@@ -17,6 +17,11 @@ given here). A run's class list and parents come from its config (`from_config`)
 A config may also merge label names into its classes (`label_merge`, {label: class}, read by `label_merge`): a merged
 name is not an output of the model; its labels count as the target class wherever labels are read (the export, the
 folds table, the pseudo-labels), and its form option is accepted. Without `label_merge` nothing is merged.
+
+A config may set `train_min_support` (an integer; absent in s1-s4, so nothing changes for them): every class of
+`classes` then needs at least that many usable human labels (after `label_merge`) before folds are written or a model
+is trained (`check_support`). A class below it stops the run with the counts and the `label_merge` line that would fold
+it into its parent; nothing is merged automatically, so the class list a model outputs is always the config's.
 """
 
 import json
@@ -176,3 +181,43 @@ def label_merge(cfg, names=None):
 def merge_labels(labels, merge):
     """Label names with `merge` applied (a name not in `merge` is kept)."""
     return [merge.get(n, n) for n in labels]
+
+
+class SupportError(ValueError):
+    """A class of the config has fewer usable human labels than its `train_min_support`."""
+
+
+def support_gate(cfg, counts):
+    """(the config's `train_min_support` or None, the classes of `classes` below it, in output order). `counts`:
+    {class: usable human labels after the merge} (a missing class counts 0)."""
+    minimum = cfg.get("train_min_support") if isinstance(cfg, dict) else None
+    if minimum is None:
+        return None, []
+    if isinstance(minimum, bool) or not isinstance(minimum, int) or minimum < 1:
+        raise ValueError(f"`train_min_support` must be a positive integer, got {minimum!r}.")
+    names, _ = from_config(cfg)
+    return minimum, [c for c in names if int(counts.get(c, 0)) < minimum]
+
+
+def support_message(cfg, counts):
+    """The lines that explain a failed `support_gate`: each class below the minimum with its count, and what to change
+    in the config (fold it into its parent with `label_merge`, label more clips, or lower the minimum)."""
+    minimum, below = support_gate(cfg, counts)
+    names, parent = from_config(cfg)
+    lines = [f"{len(below)} of {len(names)} classes have fewer than train_min_support = {minimum} usable human "
+             "labels:"]
+    for c in below:
+        target = parent[c] if parent[c] != c and parent[c] in names else None
+        fix = (f"to fold it into its parent, remove `{c}` from `classes` and add `{c}: {target}` to `label_merge`"
+               if target else "no parent class to fold it into: label more clips or lower the minimum")
+        lines.append(f"  {c}: {int(counts.get(c, 0))} ({fix})")
+    lines.append("Nothing is merged automatically: edit the config (a new class list is a decision to record), "
+                 "or label more clips and export again.")
+    return "\n".join(lines)
+
+
+def check_support(cfg, counts):
+    """Raise SupportError when a class is below the config's `train_min_support` (no-op when it is unset)."""
+    _, below = support_gate(cfg, counts)
+    if below:
+        raise SupportError(support_message(cfg, counts))

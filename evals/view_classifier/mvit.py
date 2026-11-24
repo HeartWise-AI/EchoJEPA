@@ -302,6 +302,24 @@ def decode_all(clip_ids, data_cfg, workers=8):
     return data, {c: i for i, c in enumerate(kept)}, failed, time.time() - start
 
 
+def unreadable_clips(clip_ids, data_cfg, workers=8):
+    """The clip ids `ClipDecoder` cannot read with this arm input (`decode_all`'s read, nothing kept in memory): the
+    readability check of a run without a token cache (`prepare folds`, `readable_check: decode`)."""
+    ids = list(dict.fromkeys(str(c) for c in clip_ids))
+    preprocessing, frame_read = data_settings(data_cfg)
+    dataset = ClipDecoder(ids, int(data_cfg.get("frames_per_clip", 16)), int(data_cfg.get("frame_step", 2)),
+                          int(data_cfg.get("resolution", 224)), float(data_cfg.get("zoom", 0.1)), preprocessing,
+                          frame_read)
+    loader = torch.utils.data.DataLoader(dataset, batch_size=8, num_workers=workers, collate_fn=_collate,
+                                         multiprocessing_context="spawn" if workers else None)
+    start, failed = time.time(), []
+    for items in loader:
+        failed += [ids[i] for i, clip in items if clip is None]
+    print(f"readability: {len(ids)} clips decoded in {time.time() - start:.0f} s, {len(failed)} unreadable",
+          flush=True)
+    return failed
+
+
 def make_arm(data, row, cfg, weights, classes=vc.NEW_CLASSES, parent=None):
     channel_order = cfg.get("channel_order", "rgb")
     original = load_original(weights, cfg.get("weights_sha256"))
@@ -394,6 +412,7 @@ def main(argv=None):
     labels, pseudo = read_run_inputs(cfg, args.pseudo == "on")
     out = run_dir(cfg, ARM, args.pseudo)
     classes, parent = vc.from_config(cfg)
+    vc.check_support(cfg, labels.label.value_counts().to_dict())     # train_min_support, when the config sets it
     if args.stage == "merge":
         oof = vt.merge_folds(out, labels, int(cfg["cv"]["k"]), classes)
         print(f"{ARM} pseudo {args.pseudo}: {len(oof)} out-of-fold predictions")

@@ -13,7 +13,9 @@ Three stages:
 
 - `plan`: the clip list (a manifest column, duplicates dropped, optional exclusions), sorted and cut into `--shards`
   contiguous shards, and a record of the model, config and inputs (`plan.json`, `clips.parquet`). Written once; a
-  second plan into the same folder is refused.
+  second plan into the same folder is refused. The record also names the classes below the config's
+  `report.min_class_support` human labels (`below_min_support`, from the folds table; repeated in `merge.json`):
+  they are columns of the output, but untrained or barely trained.
 - `run --stream j --streams N`: one process per stream, each with its own decoder workers; stream j does the shards
   s with s mod N = j that are not finished yet. A shard is written whole, to a temporary file then renamed
   (`shards/shard_<s>.parquet`), so a stopped stream loses at most the shards it was doing, and a rerun (with any N)
@@ -21,11 +23,16 @@ Three stages:
 - `merge`: every shard finished, every planned clip exactly once; `predictions.parquet` (readable clips),
   `unreadable.csv` and `merge.json` (counts per top view, unreadable count).
 
-A shard row: `video_path`, `readable`, `top_view`, `top_prob`, `view`, `view_prob`, then `p_<class>` (float32) for
-every class of the config, in its order (empty for an unreadable clip). `view` / `view_prob` equal `top_view` /
-`top_prob` unless the config's optional `inference.group_rule` is enabled (default off): with members M (e.g. the
-PSAX levels), `output` O and thresholds `together_min` / `single_max`, a clip whose summed probability over M is at
-least `together_min` while no single member reaches `single_max` gets `view` O with `view_prob` the summed probability.
+A shard row: `video_path`, `readable`, `top_view`, `top_prob`, `view`, `view_prob`, `view_model`, then `p_<class>`
+(float32) for every class of the config, in its order (empty for an unreadable clip). `view_model` is the plan's
+`model_tag` (`model_tag`: experiment folder / snapshot / arm / pseudo setting / number of classes / the first 12 hex
+digits of the final model's sha256, e.g. `view_classifier_v1/s5/arm_b/pseudo_off/27cls/<12 hex>`), on every row and
+in `plan.json` and `merge.json`, so these labels cannot be mistaken for the deployed 20-class classifier's (the master
+metadata's `predicted_class` and bare class-name columns) or another snapshot's. `view` / `view_prob` equal
+`top_view` / `top_prob` unless the config's optional `inference.group_rule` is enabled (default off): with members M
+(e.g. the PSAX levels), `output` O and thresholds `together_min` / `single_max`, a clip whose summed probability over M
+is at least `together_min` while no single member reaches `single_max` gets `view` O with `view_prob` the summed
+probability.
 The thresholds are parameters of the config, not tuned on the cross-validation folds.
 
 Every file goes under `--out`, which must be outside the repository (the rows name clip paths). Nothing printed names
@@ -135,6 +142,34 @@ def model_path(cfg, pseudo):
     return os.path.join(run_dir(cfg, mvit.ARM, pseudo), "fold_final", "model.pt")
 
 
+def model_tag(record):
+    """The version tag of a plan's model (see the module docstring), from the plan's own fields. The model is
+    `<experiment>/runs/<snapshot>/<arm>/pseudo_<p>/fold_final/model.pt`: the experiment is the folder above `runs`."""
+    snapshot_dir = os.path.normpath(record["model"])
+    for _ in range(4):                          # model.pt -> fold_final -> pseudo_<p> -> <arm> -> <snapshot>
+        snapshot_dir = os.path.dirname(snapshot_dir)
+    experiment = os.path.basename(os.path.dirname(os.path.dirname(snapshot_dir)))
+    return (f"{experiment}/{record['snapshot']}/{record['arm']}/pseudo_{record['pseudo']}/"
+            f"{len(record['classes'])}cls/{record['model_sha256'][:12]}")
+
+
+def label_support(cfg, classes):
+    """({class: usable human labels in the run's folds table}, the config's `report.min_class_support` (default 10),
+    the classes below it), with its `label_merge` applied (pseudo-labels are not counted). Fold `final` uses every
+    row: about 85% to train, the rest as the inner validation set that picks the setting and epoch (`train.fold_sets`).
+    A class below the minimum stays an output of the model, but its column is
+    untrained (no label) or barely trained, and the cross-validation did not score it on its own. (None, minimum,
+    None) when the config names no folds table that exists."""
+    from evals.view_classifier.io import read_folds
+    minimum = int((cfg.get("report") or {}).get("min_class_support", 10))
+    path = (cfg.get("paths") or {}).get("folds")
+    if not path or not os.path.exists(path):
+        return None, minimum, None
+    counts = read_folds(path, classes, vc.label_merge(cfg, classes)).label.value_counts()
+    support = {c: int(counts.get(c, 0)) for c in classes}
+    return support, minimum, [c for c in classes if support[c] < minimum]
+
+
 def plan(args):
     outside_repo(args.out)
     if os.path.exists(os.path.join(args.out, "plan.json")):
@@ -157,6 +192,7 @@ def plan(args):
     shard = np.repeat(np.arange(shards), np.diff(edges))
     b = cfg[mvit.ARM]
     preprocessing, frame_read = mvit.data_settings(b.get("data"))
+    support, minimum, below = label_support(cfg, classes)
     record = {
         "config": os.path.abspath(args.config), "config_sha256": file_sha256(args.config),
         "snapshot": os.path.basename(os.path.normpath(cfg["paths"]["runs"])), "arm": mvit.ARM, "pseudo": args.pseudo,
@@ -165,19 +201,21 @@ def plan(args):
         "data": {"preprocessing": preprocessing, "frame_read": frame_read, **(b.get("data") or {})},
         "legacy_ybr_fix": check_colour_fix(cfg), "legacy_ybr_fix_in_config": cfg.get("legacy_ybr_fix"),
         "group_rule": rule,
+        "human_labels_per_class": support, "min_class_support": minimum, "below_min_support": below,
         "manifest": os.path.abspath(args.manifest), "manifest_sha256": file_sha256(args.manifest),
         "manifest_rows": n_rows, "column": args.column,
         "exclude": [{"path": os.path.abspath(e), "sha256": file_sha256(e)} for e in args.exclude],
         "excluded": n_excluded, "limit": args.limit, "clips": len(clips), "shards": shards,
         "commit": _commit(), "planned_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
+    record["model_tag"] = model_tag(record)
     os.makedirs(os.path.join(args.out, "shards"), exist_ok=True)
     pd.DataFrame({"video_path": clips, "shard": shard}).to_parquet(os.path.join(args.out, "clips.parquet"),
                                                                    index=False)
     with open(os.path.join(args.out, "plan.json"), "w") as f:
         json.dump(record, f, indent=1)
     print(json.dumps({k: record[k] for k in ("snapshot", "pseudo", "clips", "excluded", "shards",
-                                             "legacy_ybr_fix")}))
+                                             "legacy_ybr_fix", "below_min_support", "model_tag")}))
 
 
 def read_plan(out):
@@ -213,8 +251,8 @@ def load_model(record, device):
     return model, lambda x: arm.prepare(x, False, None)
 
 
-def shard_table(paths, probs, readable, classes, rule):
-    """The rows of one shard: `probs` [N, C] float (rows of unreadable clips ignored)."""
+def shard_table(paths, probs, readable, classes, rule, tag):
+    """The rows of one shard: `probs` [N, C] float (rows of unreadable clips ignored); `tag` the plan's model tag."""
     n = len(paths)
     t = pd.DataFrame({"video_path": paths, "readable": readable})
     view, view_prob = apply_group_rule(probs, list(classes), rule)
@@ -223,6 +261,7 @@ def shard_table(paths, probs, readable, classes, rule):
     t["top_prob"] = np.where(readable, probs[np.arange(n), top] if n else [], np.nan).astype(np.float32)
     t["view"] = np.where(readable, view, None)
     t["view_prob"] = np.where(readable, view_prob, np.nan).astype(np.float32)
+    t["view_model"] = tag
     p = probs.astype(np.float32).copy()
     p[~readable] = np.nan
     return pd.concat([t, pd.DataFrame(p, columns=[f"p_{c}" for c in classes])], axis=1)
@@ -251,7 +290,7 @@ def run(args, model_loader=load_model):
         return
     device = torch.device(args.device)
     model, prepare = model_loader(record, device)
-    classes, rule, data = record["classes"], record["group_rule"], record["data"]
+    classes, rule, data, tag = record["classes"], record["group_rule"], record["data"], model_tag(record)
     by_shard = {s: clips.video_path[clips.shard == s].tolist() for s in todo}
     ids = [c for s in todo for c in by_shard[s]]
     dataset = mvit.ClipDecoder(ids, int(data.get("frames_per_clip", 16)), int(data.get("frame_step", 2)),
@@ -288,7 +327,8 @@ def run(args, model_loader=load_model):
                 pending = []
             end = ends[next_shard]
             write_shard(args.out, todo[next_shard],
-                        shard_table(ids[start_of:end], probs[start_of:end], readable[start_of:end], classes, rule))
+                        shard_table(ids[start_of:end], probs[start_of:end], readable[start_of:end], classes, rule,
+                                    tag))
             rate = end / max(time.time() - started, 1e-9)
             print(f"stream {args.stream}: shard {todo[next_shard]} written ({next_shard + 1}/{len(todo)}), "
                   f"{end} clips, {rate:.1f} clips/s", flush=True)
@@ -308,19 +348,24 @@ def merge(args):
         raise ValueError("A clip has more than one row.")
     if len(table) != len(clips) or set(table.video_path) != set(clips.video_path):
         raise ValueError("The shards do not hold exactly the planned clips.")
-    expected = ["video_path", "readable", "top_view", "top_prob", "view", "view_prob"] + \
+    expected = ["video_path", "readable", "top_view", "top_prob", "view", "view_prob", "view_model"] + \
         [f"p_{c}" for c in record["classes"]]
     if list(table.columns) != expected:
         raise ValueError("A shard has other columns than the plan's classes.")
+    tag = model_tag(record)
+    if (table.view_model != tag).any():
+        raise ValueError(f"A shard was written by another model than the plan's ({tag}).")
     bad = table[~table.readable]
     good = table[table.readable].reset_index(drop=True)
     if good[[f"p_{c}" for c in record["classes"]]].isna().any(axis=None):
         raise ValueError("A readable clip has missing probabilities.")
     good.to_parquet(os.path.join(args.out, "predictions.parquet"), index=False)
     bad[["video_path"]].to_csv(os.path.join(args.out, "unreadable.csv"), index=False)
-    summary = {"clips": len(table), "readable": len(good), "unreadable": len(bad),
+    summary = {"model_tag": tag, "classes": list(record["classes"]),
+               "clips": len(table), "readable": len(good), "unreadable": len(bad),
                "top_view": good.top_view.value_counts().to_dict(), "view": good.view.value_counts().to_dict(),
                "median_top_prob": float(good.top_prob.median()) if len(good) else None,
+               "below_min_support": record.get("below_min_support"),
                "merged_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     with open(os.path.join(args.out, "merge.json"), "w") as f:
         json.dump(summary, f, indent=1)
