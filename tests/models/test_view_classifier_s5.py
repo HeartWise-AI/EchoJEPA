@@ -396,5 +396,210 @@ class TestArchive27(unittest.TestCase):
         torch.testing.assert_close(got.head[1].weight[j("AORTA_ASC")], got.head[1].weight[j("PLAX")])
 
 
+BLOCKED = ["PLAX_ZOOM_MV", "AORTA_ASC"]
+S5_BLOCKED = {"classes": S5, "label_merge": S5_MERGE, "blocked_classes": BLOCKED, "train_min_support": 10}
+
+
+def masked_loader(record, device):
+    """fake_loader with the blocked classes' logits masked, as arm B's LogitMask does."""
+    model, prepare = fake_loader(record, device)
+    mask = mvit.LogitMask([c in (record.get("blocked_classes") or {}) for c in record["classes"]])
+    return torch.nn.Sequential(model, mask).to(device), prepare
+
+
+class TestBlockedClasses(unittest.TestCase):
+    """`blocked_classes`: kept in the output with probability 0, labels trained and scored as the parent."""
+
+    def test_config_checks_and_label_map(self):
+        self.assertEqual(vc.blocked_classes({"classes": S5}), ())
+        self.assertEqual(vc.blocked_classes(dict(S5_BLOCKED, blocked_classes=BLOCKED[::-1])), tuple(BLOCKED))
+        targets = {"PLAX_ZOOM_MV": "PLAX_ZOOM", "AORTA_ASC": "PLAX"}
+        self.assertEqual(vc.blocked_targets(S5_BLOCKED), targets)
+        self.assertEqual(vc.label_map(S5_BLOCKED), dict(S5_MERGE, **targets))
+        chained = dict(S5_BLOCKED, label_merge=dict(S5_MERGE, PLAX_ZOOM_TV="PLAX_ZOOM_MV"))   # a merge onto a blocked
+        self.assertEqual(vc.label_map(chained)["PLAX_ZOOM_TV"], "PLAX_ZOOM")
+        for bad in (["NOT_A_VIEW"], ["PSAX_MID"], ["PLAX_ZOOM"], ["AORTA_ASC", "AORTA_ASC"], "AORTA_ASC",
+                    ["PLAX", "AORTA_ASC"]):
+            with self.assertRaises(ValueError):           # unknown; parent PSAX not a class; own parent; repeated;
+                vc.blocked_classes(dict(S5_BLOCKED, blocked_classes=bad))   # not a list; parent blocked too
+
+    def test_gate_skips_blocked_and_warns_when_they_could_train(self):
+        counts = dict({c: 10 for c in S5}, PLAX_ZOOM_MV=0, AORTA_ASC=0)
+        self.assertEqual(vc.support_gate(S5_BLOCKED, counts), (10, []))
+        with self.assertRaises(vc.SupportError):
+            vc.check_support(S5_BLOCKED, dict(counts, SUBCOSTAL_IVC=9))
+        self.assertEqual(vc.blocked_with_support(S5_BLOCKED, {"PLAX_ZOOM_MV": 12, "AORTA_ASC": 0}), ["PLAX_ZOOM_MV"])
+        written = [c for c in S5 for _ in range(10) if c not in BLOCKED] + ["PLAX_ZOOM_MV"] * 3
+        table = pd.DataFrame({"label": written, "batch": [("1", "2")[i % 2] for i in range(len(written))]})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(prepare.print_support(S5_BLOCKED, table, tuple(S5)), [])
+        text = out.getvalue()
+        self.assertIn("blocked: PLAX_ZOOM_MV, 3 usable labels trained and scored as PLAX_ZOOM", text)
+        self.assertIn("blocked: AORTA_ASC, 0 usable labels trained and scored as PLAX", text)
+        self.assertIn("every trainable class has at least 10", text)
+        self.assertEqual(prepare.trained_counts(S5_BLOCKED, table.label)["PLAX_ZOOM"], 13)
+        more = pd.concat([table, pd.DataFrame({"label": ["PLAX_ZOOM_MV"] * 9, "batch": "2"})], ignore_index=True)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            prepare.print_support(S5_BLOCKED, more, tuple(S5))
+        self.assertIn("WARNING: blocked class PLAX_ZOOM_MV has 12 usable labels", out.getvalue())
+
+    def test_masked_head_keeps_the_old_probabilities(self):
+        """Parent init with the blocked children left out of the share, then the mask: the blocked columns are exactly
+        0, and each parent's children together still have the old classifier's probability."""
+        from evals.view_classifier import metrics as vm
+        names, parent = vc.from_config(S5_BLOCKED)
+        torch.manual_seed(0)
+        old = torch.nn.Linear(8, len(vc.OLD_CLASSES))
+        head = torch.nn.Sequential(mvit.extend_head(old, vc.OLD_CLASSES, names, parent, blocked=BLOCKED),
+                                   mvit.LogitMask([c in BLOCKED for c in names]))
+        x = torch.randn(6, 8)
+        p = torch.softmax(head(x).float(), -1).detach().numpy()
+        j = list(names).index
+        self.assertTrue((p[:, [j(c) for c in BLOCKED]] == 0).all())
+        np.testing.assert_allclose(vm.collapse_probabilities(p, names, parent, vc.OLD_CLASSES),
+                                   torch.softmax(old(x), -1).detach().numpy(), rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(p[:, j("PLAX")], torch.softmax(old(x), -1).detach().numpy()[:, 5], rtol=1e-5)
+        # training: a finite loss, and no gradient reaches the blocked rows
+        y = torch.tensor([j("PLAX_ZOOM"), j("PLAX")] * 3)
+        loss = torch.nn.functional.cross_entropy(head(x), y)
+        loss.backward()
+        self.assertTrue(torch.isfinite(loss))
+        grad = head[0].weight.grad
+        self.assertTrue((grad[[j(c) for c in BLOCKED]] == 0).all())
+        self.assertTrue((grad[j("PLAX_ZOOM")] != 0).any())
+
+    def test_arm_b_build_and_saved_mask(self):
+        names, parent = vc.from_config(S5_BLOCKED)
+        original = mvit.build_mvit(len(vc.OLD_CLASSES))
+        with mock.patch.object(mvit, "load_original", lambda *a, **k: original):
+            arm = mvit.make_arm(None, None, {"data": {}}, "unused", names, parent, vc.blocked_classes(S5_BLOCKED))
+            plain = mvit.make_arm(None, None, {"data": {}}, "unused", names, parent)
+        model = arm.build({"head_init": "parent"})
+        state = model.state_dict()
+        self.assertEqual(mvit.blocked_from_state(state, names), tuple(BLOCKED))
+        self.assertEqual(mvit.blocked_from_state(plain.build({}).state_dict(), names), ())
+        self.assertEqual(len(plain.build({}).head), 2)                    # no blocked class: the model as before
+        self.assertFalse(any(n.startswith("head.2") for n, _ in model.named_parameters()))   # a buffer, not trained
+        logits = model.head(torch.randn(2, 768))
+        self.assertTrue((logits[:, [names.index(c) for c in BLOCKED]] == mvit.MASKED_LOGIT).all())
+
+    def test_training_inputs_remap_blocked_labels(self):
+        from evals.view_classifier.io import read_run_inputs
+        with tempfile.TemporaryDirectory() as root:
+            names = list(S5)
+            written = ["PLAX_ZOOM_MV", "AORTA_ASC", "RVOT", "A4C"]
+            folds = pd.DataFrame({"clip_id": [f"/v/{i}" for i in range(4)], "patient_id": list("abcd"),
+                                  "label": written, "fold": [0, 1, 2, 3],
+                                  "y": [names.index(c) for c in ["PLAX_ZOOM_MV", "AORTA_ASC", "PSAX_AV", "A4C"]]})
+            path = os.path.join(root, "folds.csv")
+            folds.to_csv(path, index=False)
+            labels, _ = read_run_inputs(dict(S5_BLOCKED, paths={"folds": path}), False)
+        self.assertEqual(list(labels.label), ["PLAX_ZOOM", "PLAX", "PSAX_AV", "A4C"])
+        self.assertEqual(list(labels.label_as_written), written)
+        self.assertEqual(list(labels.y), [names.index(c) for c in labels.label])
+
+    def test_arm_a_refuses_blocked_classes(self):
+        from evals.view_classifier import probe
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "c.yaml")
+            dump(dict(S5_BLOCKED, legacy_ybr_fix=None, arm_a={"probe": {}}), path)
+            with self.assertRaisesRegex(SystemExit, "logit mask"):
+                probe.main(["--config", path, "--pseudo", "off", "--folds", "0", "--device", "cpu"])
+
+    def test_reports_list_blocked_classes_without_nan(self):
+        from evals.view_classifier import report
+        with tempfile.TemporaryDirectory() as root:
+            cfg, path = comparison_run(root)
+            cfg.update(blocked_classes=BLOCKED, pseudo={"threshold": 0.9, "exclude_classes": []})
+            cfg["report"].update(min_positives=1)
+            cfg["paths"]["throughput"] = os.path.join(root, "not_measured.json")
+            dump(cfg, path)
+            oof_path = os.path.join(cfg["paths"]["runs"], "arm_b", "pseudo_off", "oof_predictions.csv")
+            oof = pd.read_csv(oof_path)
+            oof["p_PLAX_ZOOM"] += oof.p_PLAX_ZOOM_MV                     # a masked run never gives them any mass
+            oof["p_PLAX_ZOOM_MV"] = 0.0
+            oof["p_AORTA_ASC"] = 0.0
+            oof.to_csv(oof_path, index=False)
+            with contextlib.redirect_stdout(io.StringIO()):
+                report.main(["--config", path])
+                ovn.main(["--config", path, "--out", os.path.join(root, "cmp")])
+            rep = os.path.join(cfg["paths"]["runs"], "report")
+            per = pd.read_csv(os.path.join(rep, "per_class.csv"))
+            mine = per[(per.arm == "arm_b") & (per.subset == "all") & (per.granularity == "new")].set_index("class")
+            for c in BLOCKED:
+                self.assertEqual(mine.loc[c, "note"], "blocked, not scored")
+                self.assertEqual((mine.loc[c, "support"], mine.loc[c, "predicted"]), (0, 0))
+            self.assertEqual(mine.loc["PLAX_ZOOM", "support"], 1)          # the PLAX_ZOOM_MV label, scored as parent
+            summary = pd.read_csv(os.path.join(rep, "summary.csv"))
+            row = summary[(summary.arm == "arm_b") & (summary.subset == "all") & (summary.granularity == "new")]
+            for m in ("accuracy", "macro_f1", "balanced_accuracy", "mean_auroc", "macro_f1_all"):
+                self.assertTrue(np.isfinite(float(row[m].iloc[0])), m)
+            self.assertIn("PLAX_ZOOM_MV -> PLAX_ZOOM", open(os.path.join(rep, "report.md")).read())
+            view = pd.read_csv(os.path.join(root, "cmp", "per_view.csv"))
+            self.assertNotIn("PLAX_ZOOM_MV", set(view["class"]))
+            rates = pd.read_csv(os.path.join(root, "cmp", "rates.csv")).set_index(["subset", "quantity"])
+            self.assertEqual(rates.loc[("all", "error, new classes")].new_count, 3)   # clip 6 right, as PLAX_ZOOM
+            self.assertIn("**Blocked classes**", open(os.path.join(root, "cmp", "old_vs_new.md")).read())
+
+
+class TestArchiveBlocked(TestArchive27):
+
+    def setUp(self):
+        super().setUp()
+        self.cfg["blocked_classes"] = BLOCKED
+        dump(self.cfg, self.config)
+        mask = torch.tensor([c in BLOCKED for c in S5])
+        torch.save({"state_dict": {"head.2.mask": mask}, "hp": {"lr": 1e-5}, "classes": list(S5)}, self.final)
+
+    def plan(self, out=None):
+        with contextlib.redirect_stdout(io.StringIO()):
+            ia.main(["plan", "--config", self.config, "--manifest", self.manifest, "--out", out or self.out])
+        return ia.read_plan(out or self.out)[0]
+
+    def test_plan_run_resume_merge(self):                  # replaces the parent's (its loader does not mask)
+        record = self.plan()
+        self.assertEqual(record["blocked_classes"], {"PLAX_ZOOM_MV": "PLAX_ZOOM", "AORTA_ASC": "PLAX"})
+        self.assertIn("/27cls-2blocked/", record["model_tag"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            ia.run(ia.argparse.Namespace(out=self.out, stream=0, streams=1, device="cpu", workers=0, batch=2),
+                   model_loader=masked_loader)
+            ia.main(["merge", "--out", self.out])
+        pred = pd.read_parquet(os.path.join(self.out, "predictions.parquet"))
+        self.assertTrue((pred[[f"p_{c}" for c in BLOCKED]] == 0).all(axis=None))
+        self.assertFalse(pred.top_view.isin(BLOCKED).any())
+        np.testing.assert_allclose(pred[[f"p_{c}" for c in S5]].sum(axis=1), 1.0, rtol=1e-5)
+        merged = json.load(open(os.path.join(self.out, "merge.json")))
+        self.assertEqual(merged["blocked_classes"], record["blocked_classes"])
+        unmasked = os.path.join(self.root, "unmasked")
+        self.plan(unmasked)
+        with contextlib.redirect_stdout(io.StringIO()):
+            ia.run(ia.argparse.Namespace(out=unmasked, stream=0, streams=1, device="cpu", workers=0, batch=2),
+                   model_loader=fake_loader)
+        with self.assertRaisesRegex(ValueError, "non-zero probability"):
+            ia.main(["merge", "--out", unmasked])
+
+    def test_plan_refuses_a_model_without_the_mask(self):
+        torch.save({"state_dict": {}, "hp": {"lr": 1e-5}, "classes": list(S5)}, self.final)
+        with self.assertRaisesRegex(ValueError, "other blocked classes"):
+            self.plan()
+
+    def test_loads_a_27_class_final_model(self):         # the real MViT with the mask: blocked probabilities are 0
+        names, parent = vc.from_config(self.cfg)
+        original = mvit.build_mvit(len(vc.OLD_CLASSES))
+        with mock.patch.object(mvit, "load_original", lambda *a, **k: original):
+            arm = mvit.make_arm(None, None, self.cfg["arm_b"], "unused", names, parent, tuple(BLOCKED))
+            model = arm.build({"head_init": "parent"})
+            torch.save({"state_dict": model.state_dict(), "hp": {"lr": 1e-5}, "classes": list(names)}, self.final)
+            record = self.plan()
+            got, prepare_input = ia.load_model(record, torch.device("cpu"))
+        x = torch.randint(0, 255, (1, 3, 16, 224, 224), dtype=torch.uint8)
+        with torch.no_grad():
+            p = torch.softmax(got(prepare_input(x)).float(), -1)
+        self.assertTrue((p[:, [names.index(c) for c in BLOCKED]] == 0).all())
+        self.assertAlmostEqual(float(p.sum()), 1.0, places=5)
+
+
 if __name__ == "__main__":
     unittest.main()

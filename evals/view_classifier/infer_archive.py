@@ -15,7 +15,9 @@ Three stages:
   contiguous shards, and a record of the model, config and inputs (`plan.json`, `clips.parquet`). Written once; a
   second plan into the same folder is refused. The record also names the classes below the config's
   `report.min_class_support` human labels (`below_min_support`, from the folds table; repeated in `merge.json`):
-  they are columns of the output, but untrained or barely trained.
+  they are columns of the output, but untrained or barely trained. Blocked classes (`blocked_classes` of the config,
+  {class: the parent its labels trained}) are recorded apart, checked against the final model's saved logit mask,
+  counted in the model tag (`27cls-2blocked`), and their columns must be exactly 0 at the merge.
 - `run --stream j --streams N`: one process per stream, each with its own decoder workers; stream j does the shards
   s with s mod N = j that are not finished yet. A shard is written whole, to a temporary file then renamed
   (`shards/shard_<s>.parquet`), so a stopped stream loses at most the shards it was doing, and a rerun (with any N)
@@ -149,8 +151,10 @@ def model_tag(record):
     for _ in range(4):                          # model.pt -> fold_final -> pseudo_<p> -> <arm> -> <snapshot>
         snapshot_dir = os.path.dirname(snapshot_dir)
     experiment = os.path.basename(os.path.dirname(os.path.dirname(snapshot_dir)))
+    blocked = record.get("blocked_classes") or {}
+    width = f"{len(record['classes'])}cls" + (f"-{len(blocked)}blocked" if blocked else "")
     return (f"{experiment}/{record['snapshot']}/{record['arm']}/pseudo_{record['pseudo']}/"
-            f"{len(record['classes'])}cls/{record['model_sha256'][:12]}")
+            f"{width}/{record['model_sha256'][:12]}")
 
 
 def label_support(cfg, classes):
@@ -165,9 +169,10 @@ def label_support(cfg, classes):
     path = (cfg.get("paths") or {}).get("folds")
     if not path or not os.path.exists(path):
         return None, minimum, None
-    counts = read_folds(path, classes, vc.label_merge(cfg, classes)).label.value_counts()
+    counts = read_folds(path, classes, vc.label_map(cfg, classes)).label.value_counts()
     support = {c: int(counts.get(c, 0)) for c in classes}
-    return support, minimum, [c for c in classes if support[c] < minimum]
+    blocked = set(vc.blocked_classes(cfg))          # untrained by design: listed apart (`blocked_classes`)
+    return support, minimum, [c for c in classes if c not in blocked and support[c] < minimum]
 
 
 def plan(args):
@@ -176,7 +181,8 @@ def plan(args):
         raise FileExistsError(f"{args.out} already has a plan: resume it with `run`, or name another --out.")
     with open(args.config) as f:
         cfg = yaml.safe_load(f)
-    classes, _ = vc.from_config(cfg)
+    classes, parent = vc.from_config(cfg)
+    blocked = vc.blocked_classes(cfg, classes, parent)
     rule = group_rule(cfg, classes)
     weights = model_path(cfg, args.pseudo)
     if not os.path.exists(weights):
@@ -184,6 +190,8 @@ def plan(args):
     saved = torch.load(weights, map_location="cpu", weights_only=True)
     if list(saved["classes"]) != list(classes):
         raise ValueError("The final model's classes differ from the config's.")
+    if mvit.blocked_from_state(saved.get("state_dict") or {}, classes) != tuple(blocked):
+        raise ValueError("The final model was trained with other blocked classes than the config's blocked_classes.")
     clips, n_excluded, n_rows = read_manifest(args.manifest, args.column, args.exclude, args.limit)
     if not len(clips):
         raise ValueError("No clip to score.")
@@ -202,6 +210,7 @@ def plan(args):
         "legacy_ybr_fix": check_colour_fix(cfg), "legacy_ybr_fix_in_config": cfg.get("legacy_ybr_fix"),
         "group_rule": rule,
         "human_labels_per_class": support, "min_class_support": minimum, "below_min_support": below,
+        "blocked_classes": {c: parent[c] for c in blocked},
         "manifest": os.path.abspath(args.manifest), "manifest_sha256": file_sha256(args.manifest),
         "manifest_rows": n_rows, "column": args.column,
         "exclude": [{"path": os.path.abspath(e), "sha256": file_sha256(e)} for e in args.exclude],
@@ -215,7 +224,8 @@ def plan(args):
     with open(os.path.join(args.out, "plan.json"), "w") as f:
         json.dump(record, f, indent=1)
     print(json.dumps({k: record[k] for k in ("snapshot", "pseudo", "clips", "excluded", "shards",
-                                             "legacy_ybr_fix", "below_min_support", "model_tag")}))
+                                             "legacy_ybr_fix", "below_min_support", "blocked_classes",
+                                             "model_tag")}))
 
 
 def read_plan(out):
@@ -243,7 +253,8 @@ def load_model(record, device):
         raise SystemExit("The colour fix (ECHOJEPA_LEGACY_YBR_FIX) differs from the plan's.")
     classes, parent = vc.from_config(cfg)
     b = cfg[mvit.ARM]
-    arm = mvit.make_arm(None, None, b, cfg["paths"]["view_classifier"], classes, parent)
+    arm = mvit.make_arm(None, None, b, cfg["paths"]["view_classifier"], classes, parent,
+                        vc.blocked_classes(cfg, classes, parent))
     saved = torch.load(record["model"], map_location="cpu", weights_only=True)
     model = arm.build(saved["hp"])
     model.load_state_dict(saved["state_dict"])
@@ -359,6 +370,9 @@ def merge(args):
     good = table[table.readable].reset_index(drop=True)
     if good[[f"p_{c}" for c in record["classes"]]].isna().any(axis=None):
         raise ValueError("A readable clip has missing probabilities.")
+    blocked = list(record.get("blocked_classes") or {})
+    if blocked and (good[[f"p_{c}" for c in blocked]].to_numpy() != 0).any():
+        raise ValueError(f"A blocked class ({blocked}) has a non-zero probability: the logit mask was not applied.")
     good.to_parquet(os.path.join(args.out, "predictions.parquet"), index=False)
     bad[["video_path"]].to_csv(os.path.join(args.out, "unreadable.csv"), index=False)
     summary = {"model_tag": tag, "classes": list(record["classes"]),
@@ -366,6 +380,7 @@ def merge(args):
                "top_view": good.top_view.value_counts().to_dict(), "view": good.view.value_counts().to_dict(),
                "median_top_prob": float(good.top_prob.median()) if len(good) else None,
                "below_min_support": record.get("below_min_support"),
+               "blocked_classes": record.get("blocked_classes") or {},
                "merged_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     with open(os.path.join(args.out, "merge.json"), "w") as f:
         json.dump(summary, f, indent=1)

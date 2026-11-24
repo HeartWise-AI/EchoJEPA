@@ -114,6 +114,8 @@ def main(argv=None):
     name = args.arm
     if name == "arm_b" or not name.startswith("arm_") or name not in cfg or "readout" in cfg[name]:
         raise ValueError(f"{name!r} is not an attentive-probe arm of the config.")
+    if vc.blocked_classes(cfg):
+        raise SystemExit("blocked_classes needs arm B's logit mask; arm A has none (remove the key for arm A).")
     labels, pseudo = read_run_inputs(cfg, args.pseudo == "on")
     out = run_dir(cfg, name, args.pseudo)
     classes, _ = vc.from_config(cfg)

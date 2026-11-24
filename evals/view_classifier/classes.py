@@ -22,6 +22,12 @@ A config may set `train_min_support` (an integer; absent in s1-s4, so nothing ch
 `classes` then needs at least that many usable human labels (after `label_merge`) before folds are written or a model
 is trained (`check_support`). A class below it stops the run with the counts and the `label_merge` line that would fold
 it into its parent; nothing is merged automatically, so the class list a model outputs is always the config's.
+
+A config may block classes (`blocked_classes`, a list; read by `blocked_classes`): a blocked class stays in `classes`
+and in every output (its `p_<class>` column, in order), but arm B masks its logit in training, validation and
+inference, so its probability is exactly 0 and it is never the top view. Its human labels are trained (and scored) as
+its parent, which must be another, unblocked class of the list (`label_map` = `label_merge` plus {blocked: parent}).
+The support gate skips blocked classes. Used to keep a view in the output list before it has enough labels.
 """
 
 import json
@@ -109,13 +115,16 @@ def collapse(names, parent=None):
     return [parent[n] for n in names]
 
 
-def head_rows(old=OLD_CLASSES, new=NEW_CLASSES, parent=None):
+def head_rows(old=OLD_CLASSES, new=NEW_CLASSES, parent=None, blocked=()):
     """For each new class, (row of the old head it starts from, bias offset). An old class whose probability is shared
     by k new classes gives each of them its row and its bias minus log(k), so the summed probability of the k classes
-    equals the old class's probability before any training."""
+    equals the old class's probability before any training. Blocked classes (`blocked_classes`, masked to probability
+    0) are not counted in k, so the masked model's summed probability still equals the old one; their rows copy the
+    parent's but never reach the output."""
     import math
     parent = PARENT if parent is None else parent
-    share = {o: len(children(o, new, parent)) for o in old}
+    blocked = set(blocked)
+    share = {o: max(1, len([c for c in children(o, new, parent) if c not in blocked])) for o in old}
     return [(old.index(parent[c]), -math.log(share[parent[c]])) for c in new]
 
 
@@ -183,20 +192,72 @@ def merge_labels(labels, merge):
     return [merge.get(n, n) for n in labels]
 
 
+def blocked_classes(cfg, names=None, parent=None):
+    """The config's `blocked_classes`, checked, in output order (empty without the key). A blocked class must be a
+    class of the list whose parent is another class of the list, not blocked itself (its labels train that class)."""
+    blocked = cfg.get("blocked_classes") if isinstance(cfg, dict) else None
+    if not blocked:
+        return ()
+    if isinstance(blocked, (str, dict)) or not isinstance(blocked, (list, tuple)):
+        raise ValueError("`blocked_classes` must be a list of class names.")
+    if names is None or parent is None:
+        names, parent = from_config(cfg)
+    blocked = [canonical(b) for b in blocked]
+    if len(set(blocked)) != len(blocked):
+        raise ValueError("`blocked_classes` lists a class twice.")
+    unknown = sorted(b for b in blocked if b not in names)
+    if unknown:
+        raise ValueError(f"`blocked_classes` names that are not classes: {unknown}.")
+    bad = sorted(b for b in blocked if parent[b] == b or parent[b] not in names or parent[b] in blocked)
+    if bad:
+        raise ValueError(f"`blocked_classes` {bad}: a blocked class needs a parent that is another, unblocked "
+                         "class of the list (its labels are trained as that class).")
+    return tuple(c for c in names if c in set(blocked))
+
+
+def blocked_targets(cfg, names=None, parent=None):
+    """{blocked class: the class its labels count as (its parent)}."""
+    if names is None or parent is None:
+        names, parent = from_config(cfg)
+    return {b: parent[b] for b in blocked_classes(cfg, names, parent)}
+
+
+def label_map(cfg, names=None):
+    """{label name: training class}: `label_merge`, then each blocked class to its parent (a merge onto a blocked
+    class goes on to the parent). This is how every reader of labels for training or scoring turns names into
+    targets; the folds table keeps the names as labelled."""
+    names_, parent = from_config(cfg)
+    names = names_ if names is None else names
+    targets = blocked_targets(cfg, names, parent)
+    out = {k: targets.get(v, v) for k, v in label_merge(cfg, names).items()}
+    out.update(targets)
+    return out
+
+
+def blocked_with_support(cfg, counts):
+    """Blocked classes that have at least `train_min_support` labels (could be trained: a warning, not an error)."""
+    minimum = cfg.get("train_min_support") if isinstance(cfg, dict) else None
+    if minimum is None:
+        return []
+    return [b for b in blocked_classes(cfg) if int(counts.get(b, 0)) >= int(minimum)]
+
+
 class SupportError(ValueError):
     """A class of the config has fewer usable human labels than its `train_min_support`."""
 
 
 def support_gate(cfg, counts):
-    """(the config's `train_min_support` or None, the classes of `classes` below it, in output order). `counts`:
-    {class: usable human labels after the merge} (a missing class counts 0)."""
+    """(the config's `train_min_support` or None, the trainable classes of `classes` below it, in output order).
+    `counts`: {class: usable human labels as trained, i.e. after `label_map`} (a missing class counts 0). Blocked
+    classes are never trained, so they are skipped."""
     minimum = cfg.get("train_min_support") if isinstance(cfg, dict) else None
     if minimum is None:
         return None, []
     if isinstance(minimum, bool) or not isinstance(minimum, int) or minimum < 1:
         raise ValueError(f"`train_min_support` must be a positive integer, got {minimum!r}.")
     names, _ = from_config(cfg)
-    return minimum, [c for c in names if int(counts.get(c, 0)) < minimum]
+    blocked = set(blocked_classes(cfg))
+    return minimum, [c for c in names if c not in blocked and int(counts.get(c, 0)) < minimum]
 
 
 def support_message(cfg, counts):
@@ -208,7 +269,8 @@ def support_message(cfg, counts):
              "labels:"]
     for c in below:
         target = parent[c] if parent[c] != c and parent[c] in names else None
-        fix = (f"to fold it into its parent, remove `{c}` from `classes` and add `{c}: {target}` to `label_merge`"
+        fix = (f"to fold it into its parent, remove `{c}` from `classes` and add `{c}: {target}` to `label_merge`; "
+               f"or keep it as an untrained output: add it to `blocked_classes` (its labels then train {target})"
                if target else "no parent class to fold it into: label more clips or lower the minimum")
         lines.append(f"  {c}: {int(counts.get(c, 0))} ({fix})")
     lines.append("Nothing is merged automatically: edit the config (a new class list is a decision to record), "

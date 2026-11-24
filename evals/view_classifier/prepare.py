@@ -192,18 +192,39 @@ def label_counts(table, classes):
     return counts
 
 
+def trained_counts(cfg, labels):
+    """{class: usable labels as trained}: the folds' names (after `label_merge`) with blocked classes moved to their
+    parents (`classes.blocked_targets`). What the support gate counts."""
+    targets = vc.blocked_targets(cfg)
+    return pd.Series([targets.get(n, n) for n in labels], dtype=str).value_counts().to_dict()
+
+
 def print_support(cfg, table, classes):
-    """Print the per-class counts and the `train_min_support` verdict; return the verdict's failing classes."""
+    """Print the per-class counts (as labelled, per batch; with blocked classes, what they are trained as and the
+    counts as trained) and the `train_min_support` verdict; return the verdict's failing classes."""
     counts = label_counts(table, classes)
+    blocked = vc.blocked_targets(cfg)
+    trained = trained_counts(cfg, table.label)
+    if blocked:
+        counts["trained_as"] = [f"{blocked[c]} (blocked)" if c in blocked else c for c in counts.index]
+        counts["total_trained"] = [0 if c in blocked else int(trained.get(c, 0)) for c in counts.index]
     print("\nusable human labels per class (after label_merge):")
     print(counts.to_string())
-    minimum, below = vc.support_gate(cfg, counts["total"].to_dict())
+    for c, target in blocked.items():
+        print(f"blocked: {c}, {int(counts.loc[c, 'total'])} usable labels trained and scored as {target}; output "
+              "column kept, probability 0")
+    minimum, below = vc.support_gate(cfg, trained)
     if minimum is None:
         print("train_min_support: not set (every class is trained, whatever its count)")
     elif below:
-        print("train_min_support: FAILS\n" + vc.support_message(cfg, counts["total"].to_dict()))
+        print("train_min_support: FAILS\n" + vc.support_message(cfg, trained))
     else:
-        print(f"train_min_support: every class has at least {minimum} usable labels")
+        print(f"train_min_support: every trainable class has at least {minimum} usable labels"
+              + (f" (blocked, not checked: {', '.join(blocked)})" if blocked else ""))
+    raw = counts["total"].to_dict()
+    for c in vc.blocked_with_support(cfg, raw):
+        print(f"WARNING: blocked class {c} has {int(raw[c])} usable labels, at least train_min_support = {minimum}: "
+              "it could be trained; remove it from `blocked_classes` if that is wanted")
     return below
 
 
@@ -230,7 +251,8 @@ def check(cfg):
         archive = json.load(open(counts_path))["all_splits"]
     else:
         archive = pd.read_parquet(p["videos"], columns=["view"]).view.value_counts().to_dict()
-    labels = vr.with_targets(table, parent, archive)
+    targets = vc.blocked_targets(cfg)               # blocked classes are scored as their parents
+    labels = vr.with_targets(table.assign(label=[targets.get(c, c) for c in table.label]), parent, archive)
     min_support = int(cfg["report"].get("min_class_support", 10))
     evaluated = vr.evaluated_classes(labels, classes, parent, min_support)
     print(f"\nevaluated classes (>= {min_support} labels):", [c for c, e in zip(classes, evaluated["new"]) if e])
@@ -286,7 +308,7 @@ def make_folds(cfg, workers=8):
     usable, drops, _ = usable_labels(cfg)
     # The gate first on the labels as exported (cheap), then again once unreadable clips are dropped.
     if print_support(cfg, usable, classes):
-        raise vc.SupportError(vc.support_message(cfg, usable.label.value_counts().to_dict()))
+        raise vc.SupportError(vc.support_message(cfg, trained_counts(cfg, usable.label)))
     stated = usable.predicted_view.astype(str).str.strip()
     prediction_mismatch = int(((stated != "") & (stated != usable.pool_view.astype(str))).sum())
     pseudo = pd.read_csv(os.path.join(p["inputs"], "pseudo_candidates.csv"), dtype=str) if pseudo_enabled(cfg) \
@@ -301,7 +323,7 @@ def make_folds(cfg, workers=8):
     usable = usable[~gone].copy()
     if gone.any():
         print(f"{int(gone.sum())} labelled clips unreadable ({readable_check}): dropped")
-        vc.check_support(cfg, usable.label.value_counts().to_dict())
+        vc.check_support(cfg, trained_counts(cfg, usable.label))
     os.makedirs(out, exist_ok=True)
     if readable_check == "decode":
         pd.DataFrame({"clip_id": sorted(unreadable)}).to_csv(os.path.join(out, "unreadable.csv"), index=False)
@@ -322,6 +344,7 @@ def make_folds(cfg, workers=8):
               "readable_check": readable_check, "train_min_support": cfg.get("train_min_support"),
               "predicted_view_differs_from_pool": prediction_mismatch,
               "per_class": table.label.value_counts().to_dict(),
+              "blocked_classes": vc.blocked_targets(cfg), "per_class_trained": trained_counts(cfg, table.label),
               "per_batch": table.batch.astype(str).value_counts().sort_index().to_dict()
               if "batch" in table.columns else None,
               "classes_without_labels": [c for c in classes if c not in set(table.label)]}

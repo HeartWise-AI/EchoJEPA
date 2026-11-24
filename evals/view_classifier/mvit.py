@@ -79,8 +79,36 @@ def load_original(path, expected_sha256=None, num_classes=len(vc.OLD_CLASSES)):
     return model
 
 
-def extend_head(linear, old=vc.OLD_CLASSES, new=vc.NEW_CLASSES, parent=None, init="parent", seed=0):
-    """A new nn.Linear(in, len(new)) from the old one (out = len(old)); see the module docstring."""
+MASKED_LOGIT = -1.0e4      # exp(-1e4) is exactly 0 in float32: a masked class's softmax probability is 0
+
+
+class LogitMask(nn.Module):
+    """The last layer of the head when classes are blocked (`classes.blocked_classes`): their logits are replaced by
+    MASKED_LOGIT (finite, so a cross-entropy stays finite), in training, validation and inference alike. The mask is a
+    saved buffer (`head.2.mask`), so a final model carries the classes it was trained with blocked."""
+
+    def __init__(self, mask):
+        super().__init__()
+        self.register_buffer("mask", torch.as_tensor(mask, dtype=torch.bool).clone())
+
+    def forward(self, logits):
+        return logits.masked_fill(self.mask.to(logits.device), MASKED_LOGIT)
+
+
+def blocked_from_state(state_dict, classes):
+    """The blocked classes a saved arm B model was trained with (its `head.2.mask`; none without one)."""
+    mask = state_dict.get("head.2.mask")
+    if mask is None:
+        return ()
+    if len(mask) != len(classes):
+        raise ValueError("The saved logit mask does not match the class list.")
+    return tuple(c for c, m in zip(classes, mask.tolist()) if m)
+
+
+def extend_head(linear, old=vc.OLD_CLASSES, new=vc.NEW_CLASSES, parent=None, init="parent", seed=0, blocked=()):
+    """A new nn.Linear(in, len(new)) from the old one (out = len(old)); see the module docstring. With `blocked`, the
+    parent's probability is shared among its unblocked children only (`classes.head_rows`), so once the blocked
+    logits are masked the summed probability of each parent's children still equals the old classifier's."""
     if linear.out_features != len(old):
         raise ValueError(f"The head has {linear.out_features} outputs, the old class list {len(old)}.")
     out = nn.Linear(linear.in_features, len(new))
@@ -99,7 +127,7 @@ def extend_head(linear, old=vc.OLD_CLASSES, new=vc.NEW_CLASSES, parent=None, ini
     if init != "parent":
         raise ValueError(f"Unknown head_init {init!r}.")
     with torch.no_grad():
-        for j, (row, offset) in enumerate(vc.head_rows(old, new, parent)):
+        for j, (row, offset) in enumerate(vc.head_rows(old, new, parent, blocked)):
             out.weight[j] = linear.weight[row]
             out.bias[j] = linear.bias[row] + offset
     return out
@@ -320,15 +348,22 @@ def unreadable_clips(clip_ids, data_cfg, workers=8):
     return failed
 
 
-def make_arm(data, row, cfg, weights, classes=vc.NEW_CLASSES, parent=None):
+def make_arm(data, row, cfg, weights, classes=vc.NEW_CLASSES, parent=None, blocked=()):
+    """Arm B on `data`. `blocked` (`classes.blocked_classes` of the run's config): those outputs are masked by a
+    `LogitMask` after the head's last linear layer; without blocked classes the model is exactly as before."""
     channel_order = cfg.get("channel_order", "rgb")
     original = load_original(weights, cfg.get("weights_sha256"))
+    unknown = [c for c in blocked if c not in classes]
+    if unknown:
+        raise ValueError(f"Blocked classes that are not classes: {unknown}.")
 
     def build(hp):
         model = build_mvit(len(vc.OLD_CLASSES))
         model.load_state_dict(original.state_dict())
         model.head[1] = extend_head(model.head[1], vc.OLD_CLASSES, classes, parent,
-                                    init=hp.get("head_init", "parent"))
+                                    init=hp.get("head_init", "parent"), blocked=blocked)
+        if blocked:
+            model.head.append(LogitMask([c in set(blocked) for c in classes]))
         return model
 
     def param_groups(model, hp):
@@ -413,6 +448,14 @@ def main(argv=None):
     out = run_dir(cfg, ARM, args.pseudo)
     classes, parent = vc.from_config(cfg)
     vc.check_support(cfg, labels.label.value_counts().to_dict())     # train_min_support, when the config sets it
+    blocked = vc.blocked_classes(cfg, classes, parent)
+    if blocked:
+        written = labels.get("label_as_written", labels.label)
+        for c in blocked:
+            print(f"blocked: {c} (logit masked, probability 0); its {int((written == c).sum())} human labels are "
+                  f"trained as {parent[c]}", flush=True)
+        if labels.label.isin(blocked).any():
+            raise ValueError("A training label is a blocked class: read the folds with classes.label_map.")
     if args.stage == "merge":
         oof = vt.merge_folds(out, labels, int(cfg["cv"]["k"]), classes)
         print(f"{ARM} pseudo {args.pseudo}: {len(oof)} out-of-fold predictions")
@@ -423,7 +466,7 @@ def main(argv=None):
     print(f"decoded {len(row)} clips in {seconds:.0f} s, {len(failed)} unreadable", flush=True)
     if failed:
         raise SystemExit(f"{len(failed)} clips could not be decoded; the arms must train on the same clips.")
-    arm = make_arm(data, row, b, cfg["paths"]["view_classifier"], classes, parent)
+    arm = make_arm(data, row, b, cfg["paths"]["view_classifier"], classes, parent, blocked)
     os.makedirs(out, exist_ok=True)
     for fold in args.folds:
         vt.run_fold(arm, labels, pseudo, fold if fold == vt.FINAL else int(fold), vt.grid_from_config(b), cfg["cv"],

@@ -127,7 +127,7 @@ def collect(cfg):
     classes, parent = vc.from_config(cfg)
     with open(os.path.join(p["inputs"], "archive_counts.json")) as f:
         archive = json.load(f)["all_splits"]
-    labels = with_targets(read_folds(p["folds"], classes, vc.label_merge(cfg, classes)), parent, archive)
+    labels = with_targets(read_folds(p["folds"], classes, vc.label_map(cfg, classes)), parent, archive)
     evaluated = evaluated_classes(labels, classes, parent, int(r.get("min_class_support", 10)))
     col = Collector(r, evaluated)
     for (arm, pseudo), oof in find_runs(p["runs"]).items():
@@ -237,10 +237,16 @@ def write(cfg):
     classes, _ = vc.from_config(cfg)
     labels, rows, per_class, confusions, old_vs_new, precision, baseline_n, evaluated = collect(cfg)
     classes_all = vc.from_config(cfg)[0]
-    below = [c for c, e in zip(classes_all, evaluated["new"]) if not e]
+    blocked = vc.blocked_targets(cfg)
+    below = [c for c, e in zip(classes_all, evaluated["new"]) if not e and c not in blocked]
     summary = pd.DataFrame(rows)
     summary.to_csv(os.path.join(out, "summary.csv"), index=False)
-    pd.concat(per_class, ignore_index=True).to_csv(os.path.join(out, "per_class.csv"), index=False)
+    per_class = pd.concat(per_class, ignore_index=True)
+    if blocked:                                   # masked outputs: never predicted, labels scored as the parent
+        hit = per_class["class"].isin(list(blocked))
+        per_class.loc[hit, "note"] = "blocked, not scored"
+        per_class.loc[hit, "evaluated"] = False
+    per_class.to_csv(os.path.join(out, "per_class.csv"), index=False)
     for (arm, pseudo, subset, gran), conf in confusions.items():
         conf.to_csv(os.path.join(out, f"confusion_{arm}_pseudo-{pseudo}_{subset}_{gran}.csv"))
     old_vs_new.to_csv(os.path.join(out, "old_classifier_vs_human.csv"))
@@ -271,7 +277,10 @@ def write(cfg):
           f"{baseline_n['labelled']}.",
           f"Classes below the minimum support of {int(cfg['report'].get('min_class_support', 10))} human labels "
           f"(trained and counted in accuracy and macro_f1_all, not scored one by one): "
-          f"{', '.join(below) if below else 'none'}.", "",
+          f"{', '.join(below) if below else 'none'}.",
+          "Blocked classes (output kept, logit masked so the probability is 0; their human labels trained and scored "
+          "as the parent; blocked, not scored): "
+          + (", ".join(f"{c} -> {t}" for c, t in blocked.items()) if blocked else "none") + ".", "",
           "Metrics on pooled out-of-fold predictions (5-fold, nested selection); intervals: percentile bootstrap "
           "over clips (one clip per patient). `old` granularity: "
           f"{len(classes)} classes collapsed to the current {len(vc.OLD_CLASSES)}. "

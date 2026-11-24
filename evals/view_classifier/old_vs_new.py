@@ -116,7 +116,7 @@ def clip_table(cfg, arm, pseudo):
     new_pred, new_pred_old."""
     p = cfg["paths"]
     classes, parent = vc.from_config(cfg)
-    merge = vc.label_merge(cfg, classes)
+    merge = vc.label_map(cfg, classes)            # blocked classes are scored as their parents
     labels = read_folds(p["folds"], classes, merge)
     for column in ("global_key", "predicted_view", "human_view"):
         if column not in labels.columns:
@@ -319,6 +319,9 @@ def markdown(cfg, arm, pseudo, rates, per_view, prefill, by_view, outcomes, left
              "PSAX. Agreement between the old classifier and the humans is therefore biased upwards, and so is any "
              "old-vs-new difference on prefilled clips; see the prefill outcome table (the `changed` and "
              "`not_prefilled` rows are the least biased).", "",
+             "**Blocked classes** (in the output with probability 0, labels scored as the parent; blocked, not "
+             "scored): " + (", ".join(f"{c} -> {t}" for c, t in vc.blocked_targets(cfg).items()) or "none") + ".",
+             "",
              "**Sampling.** The clips were drawn with fixed quotas per view the old classifier predicted (e.g. a "
              "fixed number of OTHER clips per batch). On the pool, the old classifier's OTHER count is set by that "
              "quota, and its agreement per human view is inflated: a clip it sent to another view is present only if "
