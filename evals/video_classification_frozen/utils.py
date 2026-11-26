@@ -23,7 +23,11 @@ def make_transforms(
     crop_size=224,
     num_views_per_clip=1,
     normalize=((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
+    square=None,
 ):
+    """`square` (off by default): make each frame square before any crop or resize, "pad" (or true) with
+    black bands, "resize" by stretching (src.datasets.utils.video.transforms.square_frames). Set it as the
+    encoder was pretrained (pretraining `data_aug.square`), so that probes see the same field of view."""
 
     if not training and num_views_per_clip > 1:
         print("Making EvalVideoTransform, multi-view")
@@ -31,6 +35,7 @@ def make_transforms(
             num_views_per_clip=num_views_per_clip,
             short_side_size=crop_size,
             normalize=normalize,
+            square=square,
         )
 
     else:
@@ -44,6 +49,7 @@ def make_transforms(
             motion_shift=motion_shift,
             crop_size=crop_size,
             normalize=normalize,
+            square=square,
         )
     return _frames_augmentation
 
@@ -61,9 +67,11 @@ class VideoTransform(object):
         motion_shift=False,
         crop_size=224,
         normalize=((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
+        square=None,
     ):
 
         self.training = training
+        self.square = video_transforms.resolve_square_mode(square)
 
         short_side_size = int(crop_size * 256 / 224)
         self.eval_transform = video_transforms.Compose(
@@ -103,6 +111,7 @@ class VideoTransform(object):
         )
 
     def __call__(self, buffer):
+        buffer = video_transforms.square_frames(buffer, self.square)
 
         if not self.training:
             return [self.eval_transform(buffer)]
@@ -144,7 +153,9 @@ class EvalVideoTransform(object):
         num_views_per_clip=1,
         short_side_size=224,
         normalize=((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
+        square=None,
     ):
+        self.square = video_transforms.resolve_square_mode(square)
         self.views_per_clip = num_views_per_clip
         self.short_side_size = short_side_size
         self.spatial_resize = video_transforms.Resize(short_side_size, interpolation="bilinear")
@@ -158,7 +169,7 @@ class EvalVideoTransform(object):
     def __call__(self, buffer):
 
         # Sample several spatial views of each clip
-        buffer = np.array(self.spatial_resize(buffer))
+        buffer = np.array(self.spatial_resize(video_transforms.square_frames(buffer, self.square)))
         T, H, W, C = buffer.shape
 
         num_views = self.views_per_clip

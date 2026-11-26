@@ -35,6 +35,7 @@ import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import default_collate
 
+from evals import clip_preprocessing
 from evals.video_classification_frozen import metrics as probe_metrics
 from evals.video_classification_frozen import provenance
 from evals.video_classification_frozen.models import init_module
@@ -235,7 +236,10 @@ def main(args_eval, resume_preempt=False):
     duration = args_data.get("clip_duration", None)
     num_views_per_segment = args_data.get("num_views_per_segment", 1)
     normalization = args_data.get("normalization", None)
-    
+    # Clip preprocessing as the encoder was pretrained (`evals/clip_preprocessing.py`): `temporal_padding` (black or
+    # loop) and `square` (null, pad or resize), both in `experiment.data`; absent keys keep black and no square.
+    preprocessing = clip_preprocessing.read(args_data)
+
     # --- NEW: Get Mean/Std from config ---
     target_mean = args_data.get("target_mean", None)
     target_std = args_data.get("target_std", None)
@@ -442,6 +446,7 @@ def main(args_eval, resume_preempt=False):
         training=True,
         num_workers=num_workers,
         normalization=normalization,
+        **preprocessing,
     )
     val_loader, _ = make_dataloader(
         dataset_type=dataset_type,
@@ -459,6 +464,7 @@ def main(args_eval, resume_preempt=False):
         training=False,
         num_workers=num_workers,
         normalization=normalization,
+        **preprocessing,
     )
     ipe = len(train_loader)
     logger.info(f"Dataloader created... iterations per epoch: {ipe}")
@@ -503,7 +509,9 @@ def main(args_eval, resume_preempt=False):
         "classifier": dict(args_classifier),
         "clips": {"dataset_type": dataset_type, "resolution": resolution, "frames_per_clip": frames_per_clip,
                   "frame_step": frame_step, "clip_duration": duration, "num_segments": num_segments,
-                  "num_views_per_segment": num_views_per_segment, "normalization": normalization},
+                  "num_views_per_segment": num_views_per_segment, "normalization": normalization,
+                  # only when not the default, so the fingerprints of earlier probes stay as they were.
+                  **clip_preprocessing.non_default(preprocessing)},
         "optimization": {"batch_size": batch_size, "num_epochs": num_epochs, "use_bfloat16": use_bfloat16,
                          "use_focal_loss": use_focal_loss, "multihead_kwargs": args_opt.get("multihead_kwargs")},
         "evaluation": {"low_ef_below": low_ef_below, "ef_ranges": list(ef_ranges),
@@ -532,6 +540,10 @@ def main(args_eval, resume_preempt=False):
         )
         if not val_only:
             provenance.check_fingerprint(history.get("fingerprint"), fingerprint, f"The probe in {folder}")
+        else:
+            # `val_only` skips the fingerprint (it may score other manifests), but never reads clips otherwise than
+            # the probe was trained on.
+            check_probe_preprocessing(history.get("fingerprint"), preprocessing, f"The probe {latest_path}")
         for _ in range(start_epoch * ipe):
             [s.step() for s in scheduler]
             [wds.step() for wds in wd_scheduler]
@@ -547,6 +559,7 @@ def main(args_eval, resume_preempt=False):
             args_eval, checkpoint, manifests, fingerprint, video_index, seed, parameter_counts, opt_kwargs,
             batch_size, world_size, num_epochs, low_ef_below, targets, selection,
         )
+        run_info["preprocessing"] = dict(preprocessing)  # always explicit here, also on the defaults
         if not test_only:
             save_run_record(folder, args_eval, run_info, fresh=start_epoch == 0)
 
@@ -589,6 +602,7 @@ def main(args_eval, resume_preempt=False):
             training=False,
             num_workers=num_workers,
             normalization=normalization,
+            **preprocessing,
         )
         if video_index is not None:
             check_split(video_index, test_loader.dataset, "test")
@@ -1313,6 +1327,8 @@ def run_test(
     # and choose the best head using validation only.
     checkpoint = robust_checkpoint_loader(checkpoint_path, map_location=torch.device("cpu"))
     if fingerprint is not None:
+        # The clip preprocessing first, for a clearer message than the fingerprint's (which also holds it).
+        check_probe_preprocessing(checkpoint.get("fingerprint"), fingerprint["settings"]["clips"], checkpoint_path)
         # Every rank checks the same two fingerprints, so all ranks stop together.
         provenance.check_fingerprint(checkpoint.get("fingerprint"), fingerprint, checkpoint_path,
                                      ignore=("settings.world_size",))
@@ -1566,6 +1582,13 @@ def set_rng_state(state):
         torch.cuda.set_rng_state_all(state["cuda"])
 
 
+def check_probe_preprocessing(saved_fingerprint, current, what):
+    """Refuse to score a probe with other clip preprocessing (`temporal_padding`, `square`) than its fingerprint
+    records in `settings.clips`. A probe trained before these options (or before fingerprints) used the defaults."""
+    clips = ((saved_fingerprint or {}).get("settings") or {}).get("clips")
+    clip_preprocessing.check_same(clips, current, what, "`experiment.data.temporal_padding` and `square`")
+
+
 def check_split(index, dataset, split):
     """Validate that every manifest video exists in the video index and belongs to the expected split."""
     samples = getattr(dataset, "samples", None)
@@ -1709,7 +1732,8 @@ def load_checkpoint(device, r_path, classifiers, opt, scaler, val_only=False):
                 checkpoint.get("mean_val_acc", "NA"),
             )
         logger.info(f"loaded pretrained classifier (val_only) with msg: {msg}")
-        return classifiers, opt, scaler, 0, {}
+        # Only the fingerprint, for the preprocessing check of a validation-only run.
+        return classifiers, opt, scaler, 0, {"fingerprint": checkpoint.get("fingerprint")}
 
     epoch = int(checkpoint["epoch"])
     logger.info(f"loaded pretrained classifier from epoch {epoch} with msg: {msg}")
@@ -1786,7 +1810,12 @@ def make_dataloader(
     num_workers=12,
     subset_file=None,
     normalization=None,
+    temporal_padding="black",
+    square=None,
 ):
+    """`temporal_padding` (black or loop) fills clips longer than their video; `square` (None, pad or resize) makes
+    frames square before the training crop and the evaluation resize (`evals/clip_preprocessing.py`). The defaults
+    read clips as before these options existed."""
     if normalization is None:
         normalization = DEFAULT_NORMALIZATION
 
@@ -1802,6 +1831,7 @@ def make_dataloader(
         motion_shift=False,
         crop_size=img_size,
         normalize=normalization,
+        square=square,
     )
 
     # Training: a random clip position in each segment, and each GPU's last incomplete batch
@@ -1823,6 +1853,7 @@ def make_dataloader(
         random_clip_sampling=sampling["clip_positions"] == "random",
         drop_last=sampling["drop_last"],
         subset_file=subset_file,
+        temporal_padding=temporal_padding,
     )
     return data_loader, data_sampler
 

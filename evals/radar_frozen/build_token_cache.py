@@ -3,7 +3,10 @@
 """Write the token cache RADAR trains on: the frozen encoder's tokens of every clip of one clip table.
 
 Each clip is read as the study probe reads it at evaluation: the first `frames_per_clip` frames at `frame_step`
-(a short video is padded with black frames), resized and centre-cropped to `resolution`, no augmentation. The encoder
+(a short video is padded with black frames, or with `data.temporal_padding: loop` played in a loop from its first
+frame), with `data.square` (pad or resize) made square, then resized and centre-cropped to `resolution`, no
+augmentation. Set both as the encoder was pretrained (`evals/clip_preprocessing.py`); the cache's meta records them,
+and RADAR's evaluation and validation refuse a cache read with other preprocessing than the training cache. The encoder
 is the probe's (`evals.video_classification_frozen.models.init_module`), run without gradients. One clip gives
 `prod(token_grid)` tokens, stored by `src.datasets.radar_token_cache`.
 
@@ -23,8 +26,8 @@ Two stages, so that several GPUs can share the work and an interrupted run loses
 `<out>` must be outside the repository: clip ids are file paths. Nothing printed names a clip or a study.
 
 Config (YAML): encoder {checkpoint, module_name, pretrain_kwargs, wrapper_kwargs}; data {frames_per_clip, frame_step,
-resolution, normalization}; cache {token_grid, embed_dim, dtype, use_bfloat16}. `--checkpoint` overrides
-encoder.checkpoint.
+resolution, normalization, temporal_padding (default black), square (default null)}; cache {token_grid, embed_dim,
+dtype, use_bfloat16}. `--checkpoint` overrides encoder.checkpoint.
 
 Usage (one process per GPU, then once):
     CUDA_VISIBLE_DEVICES=0 python -m evals.radar_frozen.build_token_cache encode --config <yaml> --clips <table> \\
@@ -44,6 +47,7 @@ import pandas as pd
 import torch
 import yaml
 
+from evals import clip_preprocessing
 from src.datasets.radar_study_dataset import file_sha256, read_table
 from src.datasets.radar_token_cache import TokenCache, TokenCacheWriter
 
@@ -51,6 +55,23 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 DEFAULT_NORMALIZATION = ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
 EXCLUDE_COLUMNS = ("avi_path", "video_path", "clip_id")
 CACHE_VERSION = 1    # raise when a change here alters the tokens a given config writes
+
+
+def cache_preprocessing(meta):
+    """{temporal_padding, square} a token cache's clips were read with, from its meta (`provenance.data`). A cache
+    written before these keys were recorded (or a synthetic one without provenance) reads as black and no square."""
+    return clip_preprocessing.read(((meta or {}).get("provenance") or {}).get("data"))
+
+
+def check_same_preprocessing(meta, trained_meta, what):
+    """Refuse a token cache whose clips were read with other preprocessing than the cache a model trained on."""
+    trained = cache_preprocessing(trained_meta)
+    current = cache_preprocessing(meta)
+    if current != trained:
+        raise ValueError(f"{what} was read with clip preprocessing {clip_preprocessing.describe(current)}, but the "
+                         f"training cache with {clip_preprocessing.describe(trained)}: write it with the training "
+                         "cache's `data.temporal_padding` and `data.square`.")
+    return trained
 
 
 def chunk_of(clip_id, chunks):
@@ -96,7 +117,9 @@ def provenance(config, args, n_clips, n_excluded):
         "data": {"frames_per_clip": int(data.get("frames_per_clip", 16)), "frame_step": data.get("frame_step", 2),
                  "resolution": int(data.get("resolution", 224)),
                  "normalization": data.get("normalization") or DEFAULT_NORMALIZATION,
-                 "clip_sampling": "first_window", "transform": "eval"},
+                 "clip_sampling": "first_window", "transform": "eval",
+                 # always recorded, also on the defaults; a cache written before these keys used black and no square.
+                 **clip_preprocessing.read(data)},
         "use_bfloat16": bool(config["cache"].get("use_bfloat16", True)),
         "clips_sha256": file_sha256(args.clips), "split": args.split,
         "exclude_sha256": sorted(file_sha256(e) for e in args.exclude),
@@ -114,10 +137,13 @@ class ClipReader(torch.utils.data.Dataset):
         from src.datasets.video_study_dataset import make_clip_loader
         self.clip_ids = list(clip_ids)
         self.frames = int(data.get("frames_per_clip", 16))
-        self.loader = make_clip_loader(self.frames, data.get("frame_step", 2), random_clip_sampling=False)
+        preprocessing = clip_preprocessing.read(data)
+        self.loader = make_clip_loader(self.frames, data.get("frame_step", 2), random_clip_sampling=False,
+                                       temporal_padding=preprocessing["temporal_padding"])
         self.transform = make_transforms(training=False, crop_size=int(data.get("resolution", 224)),
                                          num_views_per_clip=1,
-                                         normalize=data.get("normalization") or DEFAULT_NORMALIZATION)
+                                         normalize=data.get("normalization") or DEFAULT_NORMALIZATION,
+                                         square=preprocessing["square"])
 
     def __len__(self):
         return len(self.clip_ids)

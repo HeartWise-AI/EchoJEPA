@@ -37,6 +37,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from evals.radar_frozen.build_token_cache import check_same_preprocessing
 from evals.radar_frozen.zero_shot_eval import (
     CAPTION_COLUMNS,
     DEFAULT_PROMPTS,
@@ -114,6 +115,9 @@ class Validator:
             captions = captions[captions.scope == "bmode"]
         cache = TokenCache(section.get("cache_dir") or data["cache_dir"], token_grid=m["token_grid"],
                            embed_dim=m["embed_dim"])
+        if section.get("cache_dir") and os.path.realpath(section["cache_dir"]) != os.path.realpath(data["cache_dir"]):
+            # Another cache than training's must hold clips read the same way (`temporal_padding`, `square`).
+            check_same_preprocessing(cache.meta, TokenCache(data["cache_dir"]).meta, "validation.cache_dir")
         self.dataset = RadarStudyDataset(clips, captions[list(CAPTION_COLUMNS)], routing, cache,
                                          num_clips=data.get("num_clips", 12),
                                          selection=data.get("selection", "view_balanced"), training=False,

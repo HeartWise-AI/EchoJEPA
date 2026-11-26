@@ -1,0 +1,195 @@
+# configs/train_2_1/vitb16/pretrain-v2-scratch-od1-16f-8fps-lr4.4e-5.yaml
+#
+# Encoder retrain v2, PRETRAINING, CONTROL ARM: the archive production recipe (random initialization,
+# n_output_distillation 1, LR 4.375e-5, warmup ~15% of the steps) on the
+# v2 data and preprocessing (retrain manifest with the exclusion list, temporal_padding loop, square resize).
+# Identical to pretrain-v2-scratch-od4-16f-8fps-lr4.4e-5.yaml except n_output_distillation (1, the final
+# encoder block only) and the warmup (6,000 steps = 15%, about the production share).
+# Contrasts: a production checkpoint at a similar number of updates (no cooldown) vs this arm's e100 (no
+# cooldown) = data and preprocessing, plus what stays different: the number of updates, warmup and
+# context-loss ramp in absolute steps, epoch length and the trainer commit; this arm vs the scratch-od4
+# 4.4e-5 arm = recipe (distillation levels and warmup together).
+# LR 4.375e-5 = the production LR (EchoJEPA's 1.75e-4 at batch 1,024, linearly scaled to 256); global batch 256 (64 x 4 GPUs).
+# Temporal sampling: 16 frames at an 8 fps target: frame step = ceil(native fps) // 8, i.e. 3 on 24-31 fps
+#   loops, 2 on 16-23 fps, 4-7 on 32-63 fps. Same sampling as the production arms.
+#
+# Schedule: 100 x 400 = 40,000 steps (warmup 6,000, context-loss ramp 2,000-4,000), then
+# cooldown-v2-scratch-od1-16f-8fps-lr4.4e-5.yaml (6,000 steps). Schedule fractions:
+# warmup 15% (about the production share), ramp 5-10%, cooldown 15%.
+#
+# Checks: diagnostics.csv every 10 steps (W&B or not), the collapse guard (stops the run and
+# writes collapse_stop.json), run_record.jsonl (commit, config and manifest checksums).
+# Monitor: every 1,000 updates, label-free feature metrics and a cheap EF/view probe on a fixed
+# clip set (monitor.csv, W&B monitor/*); W&B alerts on collapse warnings, stops and plateaus.
+# Checkpoints: latest.pth.tar every epoch (400 steps), e<N>.pth.tar every 2,000 steps for
+# validation-probe selection.
+
+app: vjepa_2_1
+nodes: 1
+tasks_per_node: 4          # GPUs.
+cpus_per_task: 32
+mem_per_gpu: 44G
+folder: /your_folder/pretrain/v2-scratch-od1-16f-8fps-lr4.4e-5
+
+data:
+  # Frozen held-out patient list; the trainer refuses to start if the manifest overlaps it.
+  exclusion_list: /your_exclusion/exclusion_patients.csv
+  dataset_type: VideoDataset
+  datasets:
+  - /your_manifests/train.csv
+  # No `datasets_weights`: each pass is a shuffle of the manifest.
+  batch_size: 64           # per GPU.
+  crop_size: 224
+  patch_size: 16
+  dataset_fpcs:
+  - 16
+  fps: 8
+  tubelet_size: 2
+  num_workers: 16
+  persistent_workers: true
+  in_order: false
+  pin_mem: true
+  # Short videos are played in a loop (real frames repeated at the same step), not padded with
+  # black frames. The production branch also had loader_timeout: 900, which main does not read yet.
+  temporal_padding: loop
+
+data_aug:
+  auto_augment: false
+  motion_shift: false
+  random_horizontal_flip: false
+  random_resize_aspect_ratio:
+  - 0.9
+  - 1.1
+  random_resize_scale:
+  - 0.5
+  - 1.0
+  reprob: 0.0
+  square: resize            # frames resized to a square, then cropped (published EchoJEPA preprocessing).
+  # Probes and token caches of this encoder must use the same square: resize and temporal_padding: loop.
+
+loss:
+  loss_exp: 1.0
+  predict_all: true
+  shift_by_n: 0
+  weight_distance_loss: true
+  offset_context_loss: false
+
+mask:
+- aspect_ratio:
+  - 0.75
+  - 1.5
+  full_complement: false
+  max_keep: null
+  max_temporal_keep: 1.0
+  num_blocks: 8
+  spatial_scale:
+  - 0.15
+  - 0.15
+  temporal_scale:
+  - 1.0
+  - 1.0
+- aspect_ratio:
+  - 0.75
+  - 1.5
+  full_complement: false
+  max_keep: null
+  max_temporal_keep: 1.0
+  num_blocks: 2
+  spatial_scale:
+  - 0.7
+  - 0.7
+  temporal_scale:
+  - 1.0
+  - 1.0
+
+meta:
+  # Private W&B: replace both placeholders; the trainer refuses to start with them.
+  wandb_project: your_private_wandb_project
+  wandb_entity: your_wandb_entity
+  wandb_run_name: pretrain-v2-scratch-od1-16f-8fps-lr4.4e-5
+  num_log_videos: 0         # no input clips are uploaded.
+  dtype: bfloat16
+  eval_freq: 100
+  load_checkpoint: true     # resume from `latest.pth.tar` when present.
+  read_checkpoint: null
+  init_checkpoint: null
+  save_every_freq: 5        # e<N>.pth.tar every 5 epochs = 2,000 steps (1.65 GB each).
+  seed: 239
+  use_sdpa: true
+
+diagnostics:
+  local_log: true           # diagnostics.csv in the run folder.
+  run_record: true          # run_record.jsonl in the run folder, one line per (re)start.
+  collapse_guard:           # judged on the deepest distilled level; see CollapseGuard.
+    enabled: true
+    # Random init starts near collapse: the guard waits until the encoder has left the
+    # random-init phase.
+    start_step: 6000
+    max_clip_cosine: 0.9    # mean cosine between different clips.
+    min_effective_rank: 16.0  # of at most 63 at 64 clips per GPU; about the random-init level.
+    min_rank_frac_of_peak: 0.5  # a fall below half of the running peak.
+    patience: 50            # consecutive checks, one every 10 steps: 500 steps.
+    warn_after: 10          # W&B alert (WARN) after 100 steps of bad checks; ERROR alert at the stop.
+  # Feature monitor (app/vjepa_2_1/monitor.py). Every `every_steps` updates the teacher encodes one
+  # fixed clip set as the frozen probes see it (eval mode, centre crop, last layer) and logs monitor/*
+  # to W&B and monitor.csv: RankMe, alpha-ReQ, eigenvalue shares, mean cosine, uniformity, LiDAR
+  # (student, masked views), token rank, drift from the previous evaluation, and with `labels` a kNN and
+  # ridge EF / view probe. A TREND MONITOR on training-split patients, never a reported result: the
+  # decision stays with the frozen attentive probe on saved checkpoints. Decoding dominates the time
+  # of an evaluation. `enabled: false` turns it off.
+  monitor:
+    enabled: true
+    clips: /your_monitor/monitor_clips.csv     # `<path> <label>` lines as the training manifest; ~4,096 clips.
+    labels: /your_monitor/monitor_labels.csv   # CSV path,split(fit|score),ef,view[,patient_id]; null: no probe.
+    every_steps: 1000         # every second evaluation matches an e<N>.pth.tar checkpoint (every 2,000).
+    at_start: true            # also before the first update: the starting point of the run.
+    batch_size: 32            # clips per GPU.
+    num_workers: 4
+    lidar_clips: 1024         # LiDAR on the first 1,024 clips x 8 masked views (0: off).
+    lidar_views: 8
+    token_rank_clips: 256     # token effective rank on the first 256 clips (0: off).
+    knn_k: 20
+    plateau:                  # a notice (monitor/plateau = 1, one W&B alert), never a stop.
+      metrics: [rankme, probe/ef_ridge_mae]
+      window: 5               # evaluations, i.e. 5,000 updates.
+      min_rel_improvement: 0.01
+
+model:
+  model_name: vit_base
+  pred_depth: 12
+  pred_embed_dim: 384
+  pred_num_heads: 12
+  n_output_distillation: 1
+  has_cls_first: false
+  img_temporal_dim_size: 1
+  interpolate_rope: true
+  modality_embedding: true
+  n_registers: 0
+  n_registers_predictor: 0
+  normalize_predictor: false
+  uniform_power: true
+  use_activation_checkpointing: true
+  use_mask_tokens: true
+  use_rope: true
+  zero_init_mask_tokens: true
+  lambda_value_vid: 0.5
+  lambda_progressive: true
+  lambda_start_iter: 2000
+  lambda_end_iter: 4000
+
+optimization:
+  is_anneal: false
+  ipe: 400
+  ipe_scale: 1.25
+  ema:
+  - 0.99925
+  - 0.99925
+  weight_decay: 0.04
+  final_weight_decay: 0.04
+  clip_grad: null           # as upstream and production.
+  # `final_lr` == `lr` holds the LR constant after warmup; the decay is in cooldown.
+  start_lr: 1.0e-5
+  lr: 4.375e-5
+  final_lr: 4.375e-5
+  warmup: 15                # epochs = 6,000 steps (about the production share of ~15%).
+  epochs: 100               # x ipe 400 = 40,000 steps.

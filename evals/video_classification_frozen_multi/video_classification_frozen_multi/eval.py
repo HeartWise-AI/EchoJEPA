@@ -24,6 +24,7 @@ from torch.nn.parallel import DistributedDataParallel
 import torch.distributed as dist
 
 from evals.video_classification_frozen_multi.models import init_module
+from evals import clip_preprocessing
 from evals.video_classification_frozen_multi.utils import make_transforms
 from src.datasets.data_manager import init_data
 from src.models.attentive_pooler import AttentiveClassifier, AttentiveRegressor
@@ -188,6 +189,9 @@ def main(args_eval, resume_preempt=False):
     duration = args_data.get("clip_duration", None)
     num_views_per_segment = args_data.get("num_views_per_segment", 1)
     normalization = args_data.get("normalization", None)
+    # Clip preprocessing as the encoder was pretrained (`evals/clip_preprocessing.py`): `temporal_padding` (black or
+    # loop) and `square` (null, pad or resize) in `experiment.data`; absent keys keep black and no square.
+    preprocessing = clip_preprocessing.read(args_data)
 
     # multi-specific
     num_clips_per_video = args_data.get("num_clips_per_video", 1)
@@ -331,6 +335,7 @@ def main(args_eval, resume_preempt=False):
         miss_augment_prob=miss_augment_prob,
         min_present=min_present,
         split_name="train",
+        **preprocessing,
     )
 
     val_loader, _ = make_dataloader(
@@ -353,6 +358,7 @@ def main(args_eval, resume_preempt=False):
         miss_augment_prob=0.0,
         min_present=min_present,
         split_name="val",
+        **preprocessing,
     )
 
     ipe = len(train_loader)
@@ -1055,7 +1061,9 @@ def make_dataloader(
     normalization=None,
     miss_augment_prob=0.0,
     min_present=1,
-    split_name="train"
+    split_name="train",
+    temporal_padding="black",
+    square=None,
 ):
     if normalization is None:
         normalization = DEFAULT_NORMALIZATION
@@ -1072,6 +1080,7 @@ def make_dataloader(
         motion_shift=False,
         crop_size=img_size,
         normalize=normalization,
+        square=square,
     )
 
     # data_loader, dist_sampler = init_data(  
@@ -1115,7 +1124,8 @@ def make_dataloader(
         training=training,
         miss_augment_prob=miss_augment_prob,
         min_present=min_present,
-        split_name=split_name
+        split_name=split_name,
+        temporal_padding=temporal_padding,
     )
       
     return data_loader, data_sampler

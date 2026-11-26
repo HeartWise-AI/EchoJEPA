@@ -16,6 +16,7 @@ from torch.utils.data import Dataset
 from decord import VideoReader, cpu
 
 from src.datasets.utils.color_order import fix_legacy_colors
+from src.datasets.video_dataset import validate_temporal_padding
 from src.datasets.utils.dataloader import MonitoredDataset, NondeterministicDataLoader
 from src.datasets.utils.weighted_sampler import DistributedWeightedSampler
 
@@ -67,7 +68,8 @@ def make_videogroupdataset(
     training=False,                 # <<< NEW
     miss_augment_prob=0.0,          # <<< NEW
     min_present=1,                  # <<< NEW
-    split_name="train"
+    split_name="train",
+    temporal_padding="black",
 ):
     ds = VideoGroupDataset(
         data_paths=data_paths,
@@ -87,7 +89,8 @@ def make_videogroupdataset(
         training=training,                # <<< pass through
         miss_augment_prob=miss_augment_prob,
         min_present=min_present,
-        split_name=split_name
+        split_name=split_name,
+        temporal_padding=temporal_padding,
     )
     
     # Mark the split (used by MISS augmentation)
@@ -168,7 +171,8 @@ class VideoGroupDataset(Dataset):
         training=False, 
         miss_augment_prob=0.0, 
         min_present=1,
-        split_name="train"
+        split_name="train",
+        temporal_padding="black",
     ):
         super().__init__()
     
@@ -216,6 +220,9 @@ class VideoGroupDataset(Dataset):
         self.duration = duration
         self.fps = fps
         self.num_clips_per_video = num_clips_per_video
+        # "black" keeps this loader's own fill (past the video's end it repeats the last frame; it never
+        # blacks frames out); "loop" reads past the end from the start again, at the same step.
+        self.temporal_padding = validate_temporal_padding(temporal_padding)
         self.random_clip_sampling = random_clip_sampling
         self.allow_clip_overlap = allow_clip_overlap
         self.filter_short_videos = filter_short_videos
@@ -452,6 +459,9 @@ class VideoGroupDataset(Dataset):
             # ideal regular sampling at stride `fstp`
             inds = np.arange(start, end, fstp, dtype=np.int64)  # length <= fpc
     
+            # "loop": past the video's end, continue from its first frame at the same step.
+            if V > 0 and self.temporal_padding == "loop":
+                inds = inds % V
             # clamp to video range and pad if short
             if V > 0:
                 inds = np.clip(inds, 0, V - 1)

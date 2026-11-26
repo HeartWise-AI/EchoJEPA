@@ -65,6 +65,31 @@ def _native_stderr_discarded():
             os.close(devnull)
 
 
+# How a clip is filled when the video is too short for it (see `VideoDataset`). "black" is the default.
+TEMPORAL_PADDING_POLICIES = ("black", "loop")
+
+
+def validate_temporal_padding(policy):
+    """Return `policy` if it names a temporal-padding policy, else raise. Strict on purpose: a typo or `null` in a
+    config must not silently fall back to another policy."""
+    if not isinstance(policy, str) or policy not in TEMPORAL_PADDING_POLICIES:
+        raise ValueError(f"temporal_padding must be one of {TEMPORAL_PADDING_POLICIES}, got {policy!r}.")
+    return policy
+
+
+def cyclic_clip_indices(num_frames, frames_per_clip, step, start=0):
+    """Frame indices of a clip read from a video played in a loop: position `k` takes frame
+    `(start + k * step) mod num_frames`, rounded to the nearest frame (halves up), so the clip keeps the same frame
+    step across the wrap from the last frame back to the first. `step` may be fractional (at least 1 is expected,
+    but any positive step works); `start` is the phase (0 <= start < num_frames)."""
+    if num_frames < 1:
+        raise ValueError("A video needs at least one frame.")
+    if step <= 0:
+        raise ValueError(f"The frame step must be positive, got {step}.")
+    offsets = np.floor(start + np.arange(frames_per_clip) * float(step) + 0.5).astype(np.int64)
+    return offsets % num_frames
+
+
 def _worker_init_fn(_):
     # keep each worker to 1 CPU thread to avoid oversubscription
     try:
@@ -106,6 +131,7 @@ def make_videodataset(
     deterministic=True,
     log_dir=None,
     in_order=True,
+    temporal_padding="black",
 ):
     dataset = VideoDataset(
         data_paths=data_paths,
@@ -122,6 +148,7 @@ def make_videodataset(
         filter_long_videos=filter_long_videos,
         shared_transform=shared_transform,
         transform=transform,
+        temporal_padding=temporal_padding,
     )
 
     log_dir = pathlib.Path(log_dir) if log_dir else None
@@ -183,9 +210,22 @@ class VideoDataset(torch.utils.data.Dataset):
     """
     Video classification dataset that supports both local filesystem and S3 paths.
 
-    Every clip has exactly `frames_per_clip` frames. A video that is too short for a
-    whole clip is sampled in full and padded at the end with black frames, which are
-    reported at clip index `-1`; padding frames never duplicate real video frames.
+    Every clip has exactly `frames_per_clip` frames. `temporal_padding` decides how a clip is
+    filled when its video (or its segment, with `num_clips > 1`) is too short for it:
+
+    - "black" (default): the video is sampled in full and padded at the end with black frames,
+      which are reported at clip index `-1`; padding frames never duplicate real video frames.
+    - "loop": the video is played in a loop (wrap, not ping-pong) and read at the same frame
+      step throughout (`cyclic_clip_indices`), so the step across the wrap equals every other
+      step. Training (`random_clip_sampling`) starts at a random phase of the loop; evaluation
+      at the first frame. Every position is a real frame with its true index (no `-1`), so
+      every tubelet is a loss target. A clip that "black" fills without padding is identical
+      under both policies, including its random window.
+
+    Wrap rather than ping-pong: an echo loop of one cardiac cycle (most GE clips) is cyclic, so
+    after its last frame comes, physiologically, its first; playing it backwards would show the
+    heart moving in reverse. A clip that is not a whole number of cycles shows a phase jump at
+    each wrap (no ECG gating is available to cut it).
     """
 
     def __init__(
@@ -204,10 +244,12 @@ class VideoDataset(torch.utils.data.Dataset):
         filter_short_videos=False,
         filter_long_videos=int(10**9),
         duration=None,  # duration in seconds
+        temporal_padding="black",
     ):
         if isinstance(data_paths, str):
             data_paths = [data_paths]
         self.data_paths = data_paths
+        self.temporal_padding = validate_temporal_padding(temporal_padding)
         self.datasets_weights = datasets_weights
         self.frame_step = frame_step
         self.num_clips = num_clips
@@ -349,11 +391,20 @@ class VideoDataset(torch.utils.data.Dataset):
             return None
 
         label = self.labels[index]
-        clip_indices = [np.arange(start=0, stop=fpc, dtype=np.int32)]
+        # A still is a static clip: every position shows source frame 0, a real frame (never `-1` padding), so
+        # every tubelet is a loss target. int64 like the video clips' indices, so that a batch mixing stills and
+        # videos collates.
+        clip_indices = [np.zeros(fpc, dtype=np.int64)]
+
+        frame = image_tensor.unsqueeze(dim=0).permute((0, 2, 3, 1))  # [1, H, W, 3]
+        if self.shared_transform is None and self.transform is not None:
+            # Transform the single frame, then repeat it to `fpc` frames. A clip transform draws its random crop
+            # once per clip and applies it to every frame alike, so this equals transforming the repeated clip
+            # (tests/datasets/test_stills_pretraining.py), at 1/fpc of the cost.
+            return [self.transform(frame).repeat(1, fpc, 1, 1)], label, clip_indices
 
         # Expand to [T, H, W, 3]
-        buffer = image_tensor.unsqueeze(dim=0).repeat((fpc, 1, 1, 1))
-        buffer = buffer.permute((0, 2, 3, 1))
+        buffer = frame.repeat((fpc, 1, 1, 1))
 
         if self.shared_transform is not None:
             buffer = self.shared_transform(buffer)
@@ -511,6 +562,8 @@ class VideoDataset(torch.utils.data.Dataset):
 
         # Pad short videos to `frames_per_clip` with black frames matching the decoded shape and dtype.
         # Padding frames are marked with clip index `-1`; the last real frame is decoded, then replaced with black.
+        # Under "loop", a clip that "black" would pad is read instead from its segment played in a loop
+        # (`segment_start`, `segment_len`) at step `fstp`.
         all_indices, clip_indices, pad_masks = [], [], []
         for i in range(self.num_clips):
             n_real = fpc
@@ -534,6 +587,7 @@ class VideoDataset(torch.utils.data.Dataset):
                         )
                     indices = np.clip(indices, 0, partition_len - 1).astype(np.int64)
                     indices = indices + i * partition_len
+                    segment_start, segment_len = i * partition_len, max(1, partition_len)
                 else:
                     sample_len = min(clip_len, len(vr)) - 1
                     # Treat `sample_len` as the window's last frame index, not its length. Upstream counted
@@ -551,6 +605,12 @@ class VideoDataset(torch.utils.data.Dataset):
                     if len(vr) > clip_len and self.num_clips > 1:
                         clip_step = (len(vr) - clip_len) // (self.num_clips - 1)
                     indices = indices + i * clip_step
+                    segment_start, segment_len = i * clip_step, sample_len + 1
+
+            if self.temporal_padding == "loop" and n_real < fpc:
+                phase = np.random.randint(segment_len) if self.random_clip_sampling else 0
+                indices = segment_start + cyclic_clip_indices(segment_len, fpc, fstp, start=phase)
+                n_real = fpc
 
             # Clamp decoded frame indices to the valid video range, which prevents `-1` from being treated as
             # the last real frame when `-1` is reserved for padding.

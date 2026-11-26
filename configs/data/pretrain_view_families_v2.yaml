@@ -1,0 +1,29 @@
+# configs/data/pretrain_view_families_v2.yaml
+# View label -> view family for the view labels of the retrained view classifier s5
+# (view_classifier_v1/s5, 27 output classes), read by `data/retrain_manifests.py build --families`.
+#
+# Same format, families and weighting as pretrain_view_families.yaml (families_v1_20view, kept unchanged for the
+# builds made with it); each version is its own file. The classes s5 adds join the family of their anatomical
+# parent: PLAX_ZOOM_AV with PLAX, the three PSAX levels with PSAX, SUBCOSTAL_4C and SUBCOSTAL_IVC with SUBCOSTAL.
+# PLAX_ZOOM_MV and AORTA_ASC are blocked in s5 (never predicted) and are listed so that a model that unblocks them
+# does not stop the build; their family follows the parent s5 trains them as (merge.json `blocked_classes`:
+# PLAX_ZOOM_MV -> PLAX_ZOOM, AORTA_ASC -> PLAX). PSAX (the 20-view classifier's class, not an s5 output) stays with
+# PSAX so labels of either classifier map. A4C_RV and RVOT, options of the label form that no model outputs yet,
+# are given the parent evals/view_classifier/classes.py proposes (A4C, PSAX).
+#
+# One training manifest is written per family; each family gets `datasets_weights` proportional to
+# sqrt(clips in the family). A view label missing from this file stops the build: map it in a new version first.
+
+version: families_v2_s5
+weighting: sqrt            # sqrt | proportional | equal
+families:
+  plax: [PLAX, PLAX_ZOOM, PLAX_DEEP, PLAX_ZOOM_AV, PLAX_ZOOM_MV, AORTA_ASC]
+  psax: [PSAX, PSAX_AV, PSAX_BASAL, PSAX_MID, PSAX_APICAL, RVOT]
+  apical_4c: [A4C, A4C_ZOOM, A4C_LV, A4C_RV]
+  apical_5c: [A5C, A5C_ZOOM]
+  apical_2c: [A2C, A2C_ZOOM, A2C_LV]
+  apical_3c: [A3C, A3C_ZOOM, A3C_LV]
+  rv_inflow: [RVINF]
+  subcostal: [SUBCOSTAL, SUBCOSTAL_4C, SUBCOSTAL_IVC]
+  suprasternal: [SUPRASTERNAL]
+  other: [OTHER]

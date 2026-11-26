@@ -43,8 +43,13 @@ def init_data(
     img_size=336,
     miss_augment_prob=0.0,          # <<< NEW
     min_present=1,                  # <<< NEW
-    split_name="train"
+    split_name="train",
+    temporal_padding="black",       # short-clip fill: "black" or "loop" (src/datasets/video_dataset.py)
 ):
+    # Only the video datasets implement a temporal-padding choice; asking another dataset to loop is an error
+    # rather than silently ignored.
+    if temporal_padding != "black" and data.lower() not in ("videodataset", "videogroupdataset"):
+        raise ValueError(f"temporal_padding={temporal_padding!r} is not supported by dataset {data!r}.")
     if data.lower() == "imagenet":
         from src.datasets.imagenet1k import make_imagenet1k
 
@@ -93,6 +98,7 @@ def init_data(
             deterministic=deterministic,
             log_dir=log_dir,
             in_order=in_order,
+            temporal_padding=temporal_padding,
         )
 
     elif data.lower() == "videogroupdataset":  
@@ -121,7 +127,8 @@ def init_data(
             training=training,                 # <<< NEW
             miss_augment_prob=miss_augment_prob,          # <<< NEW
             min_present=min_present,                  # <<< NEW
-            split_name=split_name
+            split_name=split_name,
+            temporal_padding=temporal_padding,
         )
 
     return (data_loader, dist_sampler)

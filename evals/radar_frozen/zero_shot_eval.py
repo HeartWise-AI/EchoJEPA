@@ -61,7 +61,8 @@ Outputs in `out_dir`, which must be outside the repository because `predictions.
 
 The evaluation cache may be another cache than the training one (another split), written by the same frozen encoder:
 the provenance keys on which the two caches differ are listed in `metrics.json` (`cache_provenance_differences`),
-and should be only those naming the clips.
+and should be only those naming the clips. A cache whose clips were read with other preprocessing
+(`data.temporal_padding`, `data.square` of `build_token_cache.py`) than the training cache is refused.
 
 Weights & Biases (optional): `--wandb_project` with `--wandb_entity` logs every metric, interval bound and coverage
 as scalars at the checkpoint's step, with the run's settings (file names instead of paths). No study identifier and
@@ -83,6 +84,7 @@ import torch
 import yaml
 
 from evals.radar_frozen import zero_shot_metrics as zm
+from evals.radar_frozen.build_token_cache import check_same_preprocessing
 from evals.radar_frozen.train import AMP_MODES, REPO, WORKER_START_METHODS, _device, _to, build_model
 from src.datasets.radar_stills import STILL_ITEM_KEYS, StillSource, same_encoder
 from src.datasets.radar_study_dataset import RadarStudyDataset, file_sha256, read_table
@@ -435,6 +437,9 @@ def evaluate(config, checkpoint, clips, labels, out_dir, prompts=DEFAULT_PROMPTS
     if table.empty:
         raise ValueError("No clip to evaluate.")
     cache = TokenCache(cache_dir or data["cache_dir"], token_grid=m["token_grid"], embed_dim=m["embed_dim"])
+    # The evaluation cache may hold another split, never clips read otherwise (`temporal_padding`, `square`) than
+    # the cache the checkpoint trained on; caches that predate the record read as black and no square.
+    check_same_preprocessing(cache.meta, state["fingerprint"]["cache_meta"], "The evaluation token cache")
     if still_source is not None:
         same_encoder(cache.meta, still_source.cache.meta)
     dataset = RadarStudyDataset(table, pd.DataFrame(columns=list(CAPTION_COLUMNS)), routing, cache,
