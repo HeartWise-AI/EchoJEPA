@@ -176,10 +176,18 @@ class TestVideoProbeCheckpointLoad(unittest.TestCase):
             torch.save({"epoch": 2, "payload": RunsOnLoad()}, best)
             return real_fingerprint(*args, **kwargs)
 
+        # Scoring reads `best.pt` once, in the finished check; a file swapped in after that check is either
+        # refused as a pickle or never read at all. Either way its payload must not run.
+        RAN.clear()
+        if os.path.exists(MARKER):
+            os.remove(MARKER)
         with mock.patch("src.utils.checkpoint_loader.time.sleep"), \
                 mock.patch("evals.video_classification_frozen.score_validation.probe.shared_fingerprint",
                            side_effect=swap_then_fingerprint):
-            self.assert_refused(lambda: score_validation.score_validation(self.scoring_config(root, encoder, index)))
+            with self.assertRaises((pickle.UnpicklingError, ValueError)):
+                score_validation.score_validation(self.scoring_config(root, encoder, index))
+        self.assertEqual(RAN, [])
+        self.assertFalse(os.path.exists(MARKER))
 
     def scoring_files(self):
         root = os.path.join(self.tmp.name, "run")
