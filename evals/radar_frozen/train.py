@@ -100,6 +100,13 @@ measurement regression (`src/models/radar/heads.py`). They need a routing regist
 (`configs/radar/radar_routing_v1.yaml`). A step contributes when a structure or a measurement target does. See
 docs/radar/RADAR_stills_integration.md.
 
+Structure masks (optional; a config without them trains exactly as before): data.masks {cache_dir (a mask cache built
+from data.cache_dir by evals/radar_frozen/build_mask_cache.py)}; then any of loss.mask_attention_weight (option 1: KL
+from each structure's mask to its last-block attention, e.g. 0.1), model.masks.prior (option 2: learned log-coverage
+attention bias), model.masks.tokens (option 3: one mask-pooled key per clip and structure). Captions are unchanged.
+Options 2 and 3 make the masks a model input, so their evaluation needs the masks too; option 1 does not.
+See docs/radar/RADAR_structure_masks.md.
+
 Severity weights (optional, off when absent): `loss.severity_weights`, true (normal 1, mild 1.5, moderate 2.5, severe
 3, ungraded abnormal 1.5, unknown 1) or a mapping that updates those weights, weights each row of the structure loss by
 its caption's grade, read from the caption table's `normality` and `sources` columns (`src/models/radar/severity.py`,
@@ -142,6 +149,7 @@ from src.datasets.radar_study_dataset import (
     file_sha256,
     read_table,
 )
+from src.datasets.radar_masks import StructureMaskSource
 from src.datasets.radar_stills import DEMO_DIM, StillSource, same_encoder
 from src.datasets.radar_token_cache import TokenCache
 from src.datasets.study_bags import choose_bag
@@ -188,7 +196,7 @@ def code_files():
                RadarModel.__module__, load_routing.__module__, step_schedule.__module__, StructurePooler.__module__,
                build_text_encoder.__module__, check_optimizer_coverage.__module__, StillSource.__module__,
                StillMeasurementHeads.__module__, frozen_feature_key.__module__, "src.datasets.still_preprocess",
-               view_phrases.__module__,
+               view_phrases.__module__, StructureMaskSource.__module__,
                "src.utils.distributed",
                "src.models.utils.modules", "src.models.utils.pos_embs"}
     # data/radar_captions.py: the EF reader of `loss.soft_ef.source: caption_number`
@@ -207,7 +215,7 @@ def code_digest():
 
 
 def fingerprint(config, routing, cache, n_studies, normality_digest=None, bags=None, caption_digest=None,
-                stills=None, text_features=None, view_prefix=None):
+                stills=None, text_features=None, view_prefix=None, masks=None):
     """What defines the run: the config without run-control keys and data paths, and the contents behind them.
     `normality_digest`: the approved policy behind the flags of A2 and A3. `bags`: {split: `bag_record`}, the same
     in the matched baseline's run when both read the same clips. `caption_digest`: the rules the caption table was
@@ -257,6 +265,9 @@ def fingerprint(config, routing, cache, n_studies, normality_digest=None, bags=N
     data.pop("view_phrases", None)
     if view_prefix is not None:
         record["view_prefix"] = view_prefix
+    if masks is not None:               # absent without masks, so a run without them keeps its fingerprint
+        data.get("masks", {}).pop("cache_dir", None)
+        record["masks"] = masks
     record["sha256"] = hashlib.sha256(json.dumps(record, sort_keys=True, default=str).encode()).hexdigest()
     return record
 
@@ -339,13 +350,20 @@ def build_model(config, routing):
                         "still_cond_dim": cond_dim if still_model.get("cond", True) else 0,
                         "still_heatmap_bias": bool(still_model.get("heatmap_bias", False)),
                         "demo_dim": DEMO_DIM if still_model.get("demo_film", False) else 0}
+    mask_model, mask_weight = m.get("masks") or {}, float(lc.get("mask_attention_weight", 0.0))
+    if (mask_model.get("prior") or mask_model.get("tokens")) and not config["data"].get("masks"):
+        raise ValueError("model.masks.prior and model.masks.tokens make the masks an input: they need data.masks.")
+    mask_kwargs = {"mask_prior": bool(mask_model.get("prior", False)),
+                   "mask_tokens": bool(mask_model.get("tokens", False))}
+    if "prior_eps" in mask_model:
+        mask_kwargs["mask_prior_eps"] = float(mask_model["prior_eps"])
     pooler = StructurePooler(
         embed_dim=m["embed_dim"], num_structures=len(trained), token_grid=tuple(m["token_grid"]),
         num_view_classes=len(routing.view_classes),
         num_acquisition_classes=len(config["data"].get("acquisition_classes", ("bmode", "color_flow"))),
         depth=m.get("depth", 2), num_heads=m.get("num_heads", 12), mlp_ratio=m.get("mlp_ratio", 4.0),
         proj_dim=m.get("proj_dim", 256), use_activation_checkpointing=m.get("activation_checkpointing", False),
-        **still_kwargs)
+        **still_kwargs, **mask_kwargs)
     heads, head_index = None, None
     if heads_config:
         stream_columns = list(still_data.get("cond_columns", []))
@@ -368,9 +386,9 @@ def build_model(config, routing):
         uniform_fallback=lc.get("uniform_fallback"),
         uniform_fallback_min_distinct=lc.get("uniform_fallback_min_distinct", 1))
     if heads is None:
-        return RadarModel(pooler, text_encoder, loss), tokenizer
+        return RadarModel(pooler, text_encoder, loss, mask_attention_weight=mask_weight), tokenizer
     return RadarModel(pooler, text_encoder, loss, heads, heads_config.get("weight", 1.0),
-                      heads_config.get("target_weights"), head_index), tokenizer
+                      heads_config.get("target_weights"), head_index, mask_attention_weight=mask_weight), tokenizer
 
 
 def read_stills(section, routing, split, heads=None, scaler=None, demo_stats=None):
@@ -387,6 +405,17 @@ def read_stills(section, routing, split, heads=None, scaler=None, demo_stats=Non
                        num_stills=section.get("num_stills", 8), cond_columns=section.get("cond_columns", []),
                        target_columns=(heads or {}).get("targets", []), scaler=scaler,
                        heatmap_column=section.get("heatmap_column"), demographics=demographics, demo_stats=demo_stats)
+
+
+def read_masks(section, cache, routing):
+    """The structure masks of `data.masks` ({cache_dir}): a mask cache built from this token cache (its provenance
+    names the token cache's index digest, so masks of other clips or another frame sampling are refused)."""
+    masks = StructureMaskSource(TokenCache(section["cache_dir"]), [s.name for s in routing.trained])
+    source = masks.cache.meta.get("provenance", {}).get("token_cache_index_sha256")
+    if source != cache.meta.get("index_sha256"):
+        raise ValueError("The mask cache was built from another token cache (index digest differs): rebuild it with "
+                         "evals/radar_frozen/build_mask_cache.py from data.cache_dir.")
+    return masks
 
 
 def param_groups(model, opt):
@@ -593,18 +622,26 @@ def train(config, out_dir, resume=True, stop_after_epoch=None, allow_code_change
     stills = read_stills(data["stills"], routing, split, config.get("heads")) if data.get("stills") else None
     if stills is not None:
         same_encoder(cache.meta, stills.cache.meta)
+    masks = read_masks(data["masks"], cache, routing) if data.get("masks") else None
+    mask_model = m.get("masks") or {}
+    if config.get("loss", {}).get("mask_attention_weight", 0) and masks is None:
+        raise ValueError("loss.mask_attention_weight needs structure masks (data.masks).")
+    if (mask_model.get("prior") or mask_model.get("tokens")) and config.get("validation"):
+        raise ValueError("validation does not read data.masks yet; model.masks.prior / tokens cannot be validated "
+                         "during training (option 1, loss.mask_attention_weight, can).")
     dataset = RadarStudyDataset(clips, captions, routing, cache, num_clips=data.get("num_clips", 12),
                                 selection=data.get("selection", "view_balanced"), training=True, seed=seed,
                                 acquisition_classes=data.get("acquisition_classes", ("bmode", "color_flow")),
                                 normal_fraction=data.get("normal_fraction", 1.0), stills=stills,
-                                view_prefix=phrases, color_flow_captions=data.get("color_flow_captions", False))
+                                view_prefix=phrases, color_flow_captions=data.get("color_flow_captions", False),
+                                masks=masks)
     global_batch = int(opt["global_batch"])
     sampler = StudyBatchSampler(len(dataset), global_batch, rank, world_size, seed)
     schedule = step_schedule(len(dataset), global_batch, opt["epochs"], opt.get("warmup_fraction", 0.05))
     record = fingerprint(config, routing, cache, len(dataset), normality_digest, {split: dataset.bag_record()},
                          build.get("policy_digest"), stills.record() if stills is not None else None,
                          frozen_feature_key(config["text"], data.get("text_cache_dir")),
-                         phrases.record() if phrases else None)
+                         phrases.record() if phrases else None, masks.record() if masks is not None else None)
     code = code_digest()
 
     model, tokenizer = build_model(config, routing)
@@ -727,6 +764,8 @@ def train(config, out_dir, resume=True, stop_after_epoch=None, allow_code_change
                                        for n, s in stats.items()}}
                 if model.last_measurement is not None:
                     line["measurement"] = model.last_measurement
+                if model.last_mask is not None:
+                    line["mask"] = model.last_mask
                 with open(os.path.join(out_dir, "log.jsonl"), "a") as f:
                     f.write(json.dumps(line) + "\n")
                 log_scalars(wandb_run, {"train/loss": loss, "train/temperature": line["temperature"],

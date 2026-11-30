@@ -31,6 +31,21 @@ the still's total prior weight stays that of unbiased tokens. With `demo_dim`, t
 modulated by the study's demographics (FiLM, starting at the identity); off by default because age and sex can stand
 in for the image in the contrastive loss. A structure with neither a usable clip nor a usable still falls back on
 the null token, as before. Without the still stream, the module, its parameters and its outputs are those of v0.
+
+Structure masks (optional; `clip_mask` [B, C, L, S]: the fraction of each clip token's patch that the structure's
+mask covers, from `evals/radar_frozen/build_mask_cache.py`, and `clip_mask_valid` [B, C, S]: the clip has a
+QC-passing mask of the structure). Three uses, each off by default:
+- `return_attention=True` (option 1, the attention loss in `src/models/radar/model.py`): the forward also returns
+  the last block's attention of each structure over the clip tokens, averaged over heads, [B, S, C * L]. That
+  block then computes its attention explicitly (no fused kernel, no activation checkpointing).
+- `mask_prior` (option 2): each structure adds `scale_s * log(coverage + mask_prior_eps)` to the logits of the clip
+  tokens it has a mask for, normalised per clip so that the clip keeps the total prior weight of its L unbiased
+  tokens (as the still heat-map). `scale_s` starts at zero, so the pooler starts as without masks. A key bias is
+  then per structure, [B, S, N].
+- `mask_tokens` (option 3): per (clip, structure) with a mask, one extra key: the coverage-weighted mean of the
+  clip's embedded tokens plus a learned per-structure mask marker. Only that structure may attend to it, and only
+  when it may use the clip.
+Without masks the parameters (created after every other one) and the outputs are unchanged.
 """
 
 import math
@@ -59,9 +74,10 @@ class MaskedCrossAttention(nn.Module):
         self.k = nn.Linear(dim, dim, bias=False)
         self.v = nn.Linear(dim, dim)
 
-    def forward(self, q, x, allowed, key_bias=None):
-        """q: [B, S, D]; x: [B, N, D]; allowed: [B, S, N] bool, True where query s may attend key n; key_bias: None or
-        [B, N] added to the logits of key n for every query (where allowed)."""
+    def forward(self, q, x, allowed, key_bias=None, return_weights=False):
+        """q: [B, S, D]; x: [B, N, D]; allowed: [B, S, N] bool, True where query s may attend key n; key_bias: None,
+        [B, N] added to the logits of key n for every query, or [B, S, N] per query (where allowed).
+        With `return_weights`, returns (output, attention weights averaged over heads [B, S, N])."""
         B, S, D = q.shape
         N = x.shape[1]
         h = self.num_heads
@@ -70,10 +86,16 @@ class MaskedCrossAttention(nn.Module):
         v = self.v(x).reshape(B, N, h, D // h).transpose(1, 2)
         mask = allowed[:, None]
         if key_bias is not None:
-            bias = key_bias[:, None, None, :].to(q.dtype)
+            bias = (key_bias[:, None, None, :] if key_bias.dim() == 2 else key_bias[:, None]).to(q.dtype)
             mask = torch.where(mask, bias, torch.full((), float("-inf"), dtype=q.dtype, device=q.device))
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
-        return out.transpose(1, 2).reshape(B, S, D)
+        if not return_weights:
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+            return out.transpose(1, 2).reshape(B, S, D)
+        logits = (q.float() @ k.float().transpose(-2, -1)) / math.sqrt(D // h)
+        logits = logits.masked_fill(~mask, float("-inf")) if mask.dtype == torch.bool else logits + mask.float()
+        weights = logits.softmax(dim=-1)
+        out = (weights.to(v.dtype) @ v).transpose(1, 2).reshape(B, S, D)
+        return out, weights.mean(dim=1)
 
 
 class StructureBlock(nn.Module):
@@ -86,7 +108,11 @@ class StructureBlock(nn.Module):
         self.norm2 = nn.LayerNorm(dim)
         self.mlp = MLP(in_features=dim, hidden_features=int(dim * mlp_ratio))
 
-    def forward(self, q, x, allowed, key_bias=None):
+    def forward(self, q, x, allowed, key_bias=None, return_weights=False):
+        if return_weights:
+            out, weights = self.xattn(q, self.norm1(x), allowed, key_bias, return_weights=True)
+            q = q + out
+            return q + self.mlp(self.norm2(q)), weights
         q = q + self.xattn(q, self.norm1(x), allowed, key_bias)
         return q + self.mlp(self.norm2(q))
 
@@ -96,7 +122,8 @@ class StructurePooler(nn.Module):
 
     def __init__(self, embed_dim, num_structures, token_grid, num_view_classes=0, num_acquisition_classes=0,
                  depth=2, num_heads=12, mlp_ratio=4.0, proj_dim=256, use_activation_checkpointing=False,
-                 still_token_grid=None, num_still_types=0, still_cond_dim=0, still_heatmap_bias=False, demo_dim=0):
+                 still_token_grid=None, num_still_types=0, still_cond_dim=0, still_heatmap_bias=False, demo_dim=0,
+                 mask_prior=False, mask_tokens=False, mask_prior_eps=0.01):
         super().__init__()
         T, H, W = token_grid
         if H != W:
@@ -146,6 +173,16 @@ class StructurePooler(nn.Module):
         if self.demo_film is not None:
             nn.init.zeros_(self.demo_film.weight)
             nn.init.zeros_(self.demo_film.bias)
+        # Structure masks: created last, so a pooler without them keeps the parameters and initialisation of before.
+        self.mask_prior_eps = float(mask_prior_eps)
+        self.mask_prior_scale = nn.Parameter(torch.zeros(num_structures)) if mask_prior else None
+        self.mask_marker = nn.Parameter(torch.zeros(num_structures, embed_dim)) if mask_tokens else None
+        if self.mask_marker is not None:
+            nn.init.trunc_normal_(self.mask_marker, std=0.02)
+
+    @property
+    def uses_masks(self):
+        return self.mask_prior_scale is not None or self.mask_marker is not None
 
     @staticmethod
     def _embed(layer, ids):
@@ -184,9 +221,29 @@ class StructurePooler(nn.Module):
             bias = bias.reshape(B, K * Ls)
         return x.reshape(B, K * Ls, D), usable, bias
 
+    def _mask_prior(self, clip_mask, mask_usable):
+        """Per-structure bias [B, S, C * L] of the clip tokens (option 2): zero where the structure has no mask of the
+        clip, else `scale_s * log(coverage + eps)` shifted so that the clip's total prior weight stays L."""
+        B, C, L, S = clip_mask.shape
+        cover = clip_mask.permute(0, 3, 1, 2).float()                                       # [B, S, C, L]
+        bias = self.mask_prior_scale.float()[None, :, None, None] * torch.log(cover + self.mask_prior_eps)
+        bias = bias - (torch.logsumexp(bias, dim=-1, keepdim=True) - math.log(L))
+        return torch.where(mask_usable[..., None], bias, 0.0).reshape(B, S, C * L)
+
+    def _mask_keys(self, x, clip_mask, mask_usable):
+        """(keys [B, C * S, D], usable [B, S, C * S]) of option 3: per (clip, structure), the coverage-weighted mean of
+        the clip's embedded tokens plus the structure's mask marker; key (c, s) is usable by structure s only."""
+        B, C, L, S = clip_mask.shape
+        w = clip_mask.to(x.dtype)
+        pooled = torch.einsum("bcls,bcld->bcsd", w, x) / w.sum(dim=2).clamp_min(1e-6)[..., None]
+        keys = (pooled + self.mask_marker.to(x.dtype)).reshape(B, C * S, -1)
+        own = torch.eye(S, dtype=torch.bool, device=x.device)                               # [S (query), S (key)]
+        usable = mask_usable.permute(0, 2, 1)[:, None, :, :] & own[None, :, None, :]       # [B, S, C, S]
+        return keys, usable.reshape(B, S, C * S)
+
     def forward(self, tokens, clip_valid, eligible, view_ids=None, acquisition_ids=None, still_tokens=None,
                 still_valid=None, still_eligible=None, still_type_ids=None, still_cond=None, still_bias=None,
-                demo=None):
+                demo=None, clip_mask=None, clip_mask_valid=None, return_attention=False):
         """
         tokens: [B, C, L, D] frozen tokens of C clip slots, L = T * H * W in (t, h, w) order.
         clip_valid: [B, C] bool, False for padded slots.
@@ -195,8 +252,11 @@ class StructurePooler(nn.Module):
         Still stream (with `still_token_grid`; all None skips it): still_tokens [B, K, Ls, D], still_valid [B, K],
         still_eligible [B, S, K], still_type_ids [B, K] (-1 unknown), still_cond [B, K, c], still_bias [B, K, Ls].
         demo: [B, demo_dim] (with `demo_dim`).
+        clip_mask [B, C, L, S] (coverage in [0, 1]) and clip_mask_valid [B, C, S] bool: structure masks (see the
+        module docstring); required with `mask_prior` or `mask_tokens`, optional otherwise.
         Returns (features [B, S, D] before the projection, embeddings [B, S, P] L2-normalised,
-        has_clip [B, S] bool: at least one usable clip, or still when the still stream is used).
+        has_clip [B, S] bool: at least one usable clip, or still when the still stream is used), and with
+        `return_attention` also the last block's head-averaged attention over the clip tokens [B, S, C * L].
         """
         B, C, L, D = tokens.shape
         S = self.num_structures
@@ -220,6 +280,22 @@ class StructurePooler(nn.Module):
         keys = [self.null_token.expand(B, 1, D).to(x.dtype), x.reshape(B, C * L, D)]
         usable = [(eligible & clip_valid[:, None, :]).repeat_interleave(L, dim=-1)]
         key_bias = None
+        biases = [None, None]               # per-structure bias of the null token and the clip tokens (option 2)
+        mask_usable = None
+        if self.uses_masks:
+            if clip_mask is None or clip_mask_valid is None:
+                raise ValueError("clip_mask and clip_mask_valid are required with mask_prior or mask_tokens.")
+            if clip_mask.shape != (B, C, L, S) or clip_mask_valid.shape != (B, C, S):
+                raise ValueError("clip_mask must be [B, C, L, S] and clip_mask_valid [B, C, S].")
+            mask_usable = (clip_mask_valid.permute(0, 2, 1) & eligible & clip_valid[:, None, :]
+                           & (clip_mask.sum(dim=2) > 0).permute(0, 2, 1))                    # [B, S, C]
+            if self.mask_prior_scale is not None:
+                biases = [x.new_zeros(B, S, 1, dtype=torch.float32), self._mask_prior(clip_mask, mask_usable)]
+            if self.mask_marker is not None:
+                mask_x, mask_ok = self._mask_keys(x, clip_mask, mask_usable)
+                keys.append(mask_x)
+                usable.append(mask_ok)
+                biases.append(x.new_zeros(B, S, C * S, dtype=torch.float32) if biases[1] is not None else None)
         if still_tokens is not None:
             still_x, still_usable, still_key_bias = self._still_keys(still_tokens.to(x.dtype), still_valid,
                                                                      still_eligible, still_type_ids, still_cond,
@@ -227,7 +303,13 @@ class StructurePooler(nn.Module):
             keys.append(still_x)
             usable.append(still_usable)
             if still_key_bias is not None:
-                key_bias = torch.cat([still_key_bias.new_zeros(B, 1 + C * L), still_key_bias], dim=1)
+                n_before = sum(k.shape[1] for k in keys[:-1])
+                key_bias = torch.cat([still_key_bias.new_zeros(B, n_before), still_key_bias], dim=1)
+            if biases[1] is not None:
+                biases.append(still_key_bias[:, None].expand(B, S, -1).float() if still_key_bias is not None
+                              else x.new_zeros(B, S, still_x.shape[1], dtype=torch.float32))
+        if biases[1] is not None:           # option 2: the key bias becomes per structure, the still bias included
+            key_bias = torch.cat(biases, dim=-1)
         x = torch.cat(keys, dim=1)
         usable = torch.cat(usable, dim=-1)
         has_clip = usable.any(dim=-1)
@@ -238,11 +320,17 @@ class StructurePooler(nn.Module):
                 raise ValueError("demo is required with demo_dim.")
             gamma, beta = self.demo_film(demo.to(q.dtype)).chunk(2, dim=-1)
             q = q * (1 + gamma[:, None]) + beta[:, None]
-        for block in self.blocks:
-            if self.use_activation_checkpointing and self.training:
+        attention = None
+        for i, block in enumerate(self.blocks):
+            if return_attention and i == len(self.blocks) - 1:
+                q, weights = block(q, x, allowed, key_bias, return_weights=True)
+                attention = weights[:, :, 1:1 + C * L]
+            elif self.use_activation_checkpointing and self.training:
                 q = torch.utils.checkpoint.checkpoint(block, q, x, allowed, key_bias, use_reentrant=False)
             else:
                 q = block(q, x, allowed, key_bias)
         features = self.norm(q)
         embeddings = torch.einsum("bsd,sdp->bsp", features, self.proj_weight.to(features.dtype)) + self.proj_bias
+        if return_attention:
+            return features, F.normalize(embeddings.float(), dim=-1), has_clip, attention
         return features, F.normalize(embeddings.float(), dim=-1), has_clip
