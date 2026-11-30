@@ -2089,6 +2089,7 @@ def run_sheet(args):
                 "clip_strata": strata_digest(audit_strata(flags))}
         described = ("audit sample: " + ", ".join(f"{v['sampled']} of {v['population']} {k}"
                                                   for k, v in strata.items()))
+    check_keys(rows.global_key, "--flags")
     private_dir(args.out_dir)
     changed = changed_media(rows, os.path.join(args.out_dir, "decoder.log"))
     if changed:
@@ -2856,6 +2857,14 @@ def completed(path, step, inputs=None):
         raise SystemExit(f"{os.path.basename(path)} is not the output of a completed `{step}` run, or changed "
                          f"since: rerun {step}.")
     return path
+
+
+def check_keys(keys, name):
+    """Stop unless every global_key in `keys` is of KEY_PATTERN, as `features` takes them: a step writes the key into
+    file names and pages unescaped, so one read from a file that may have been edited since is checked again."""
+    if not keys.fillna("").astype(str).str.fullmatch(KEY_PATTERN).all():
+        raise SystemExit(f"{name} holds a global_key other than letters, digits, '.', '_' and '-': rerun features "
+                         "and flag.")
 
 
 def _source(path, inputs=None):
