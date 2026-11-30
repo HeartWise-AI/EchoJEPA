@@ -1337,7 +1337,7 @@ def run_test(
     """
     # First load the checkpoint onto CPU, then retrieve the validation score for every probe head
     # and choose the best head using validation only.
-    checkpoint = robust_checkpoint_loader(checkpoint_path, map_location=torch.device("cpu"), weights_only=True)
+    checkpoint = load_probe_checkpoint(checkpoint_path)
     if fingerprint is not None:
         # Every rank checks the same two fingerprints, so all ranks stop together.
         provenance.check_fingerprint(checkpoint.get("fingerprint"), fingerprint, checkpoint_path,
@@ -1661,12 +1661,19 @@ def _save_probe_checkpoints(save_dict, folder, is_best, rank, device):
         raise RuntimeError("Rank 0 could not save the probe checkpoint; stopping every rank.")
 
 
+def load_probe_checkpoint(path, mmap=False):
+    """A probe checkpoint (`latest.pt`, `best.pt`, an epoch snapshot) as `_save_probe_checkpoints` wrote it:
+    tensors and plain containers only, so it is read with `weights_only=True` (the default only from torch
+    2.6) and a file holding anything else, such as pickled code from an untrusted folder, is refused, not run."""
+    return robust_checkpoint_loader(path, map_location=torch.device("cpu"), weights_only=True, mmap=mmap)
+
+
 def check_finished(folder, num_epochs):
     """Refuse to test a probe that has not finished training, or whose `best.pt` is not the epoch
-    `latest.pt` records as the best (by epoch and validation score)."""
+    `latest.pt` records as the best (by epoch and validation score). Returns the `best.pt` it checked."""
     def saved(name):
         path = os.path.join(folder, name)
-        return torch.load(path, map_location="cpu", weights_only=True, mmap=True) if os.path.exists(path) else {}
+        return load_probe_checkpoint(path, mmap=True) if os.path.exists(path) else {}
 
     latest = saved("latest.pt")
     done = latest.get("epoch", 0)
@@ -1677,6 +1684,7 @@ def check_finished(folder, num_epochs):
     if (best.get("epoch"), best.get("best_val_acc")) != recorded:
         raise RuntimeError(f"`best.pt` holds epoch {best.get('epoch')}, but training selected epoch {recorded[0]} "
                            f"(validation {recorded[1]}): the folder does not hold the selected probe.")
+    return best
 
 
 def restore_best(folder, best_epoch):
@@ -1684,8 +1692,7 @@ def restore_best(folder, best_epoch):
     run stopped after saving an epoch's `best.pt` and before its `latest.pt`: that epoch is trained
     again, and `best.pt` goes back to the recorded best epoch, copied from its snapshot."""
     best_path = os.path.join(folder, "best.pt")
-    if (os.path.exists(best_path)
-            and torch.load(best_path, map_location="cpu", weights_only=True, mmap=True)["epoch"] == best_epoch):
+    if os.path.exists(best_path) and load_probe_checkpoint(best_path, mmap=True)["epoch"] == best_epoch:
         return
     snapshot = os.path.join(folder, f"epoch_{best_epoch:03d}.pt")
     if not os.path.exists(snapshot):
@@ -1701,7 +1708,7 @@ def checkpoint_reference(path, task_type, head_names, fingerprint, sha=None):
     """Describe a saved probe without its filesystem path using its file name, SHA-256,
     epoch, validation-selected head and score, and encoder checkpoint identity."""
     # Loads the checkpoint.
-    saved = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    saved = load_probe_checkpoint(path, mmap=True)
     # Gets the validation score of every head.
     val = np.asarray(saved["val_acc_per_head"], dtype=float)
     # Chooses the best head.
@@ -1719,7 +1726,7 @@ def checkpoint_reference(path, task_type, head_names, fingerprint, sha=None):
 
 
 def load_checkpoint(device, r_path, classifiers, opt, scaler, val_only=False):
-    checkpoint = robust_checkpoint_loader(r_path, map_location=torch.device("cpu"), weights_only=True)
+    checkpoint = load_probe_checkpoint(r_path)
     logger.info(f"read-path: {r_path}")
 
     # -- loading classifier(s)

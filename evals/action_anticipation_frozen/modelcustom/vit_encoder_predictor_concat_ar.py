@@ -28,6 +28,7 @@ import torch
 
 import src.models.predictor as vit_pred
 import src.models.vision_transformer as vit
+from src.utils.checkpoint_loader import robust_checkpoint_loader
 
 logging.basicConfig()
 logger = logging.getLogger()
@@ -45,7 +46,7 @@ def init_module(
     **kwargs,
 ):
     logger.info(f"Loading pretrained model from {checkpoint}")
-    checkpoint = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    checkpoint = robust_checkpoint_loader(checkpoint, map_location="cpu")
 
     # ----------------------------------------------------------------------- #
     # Initialize Encoder

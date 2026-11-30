@@ -199,6 +199,7 @@ def run_make(args):
     bases = base_clips(flags, answers, args.per_vendor, args.seed)
     if bases.empty:
         raise SystemExit("No clip labelled clean with a DICOM scan area among --flags: nothing to copy.")
+    clip_screen.check_keys(bases.global_key, "--flags")
     from decord import VideoReader, cpu
 
     ffmpeg, secret = clip_screen.find_ffmpeg(), radar_pilot.load_secret(out)

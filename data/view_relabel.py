@@ -212,6 +212,7 @@ def prepare(args):
     picked = pick_clips(screened, record["quotas"])
     if args.shuffle:  # with the draw's seed: the order, like the clips, is reproducible.
         picked = picked.sample(frac=1.0, random_state=record["seed"])
+    clip_screen.check_keys(picked.global_key, "shortlist_clips.csv")
     changed = clip_screen.changed_media(picked, os.path.join(args.out_dir, MEDIA_LOG))
     if changed:
         raise SystemExit(f"{len(changed)} picked clips no longer hold the video or DICOM regions the screen read: "

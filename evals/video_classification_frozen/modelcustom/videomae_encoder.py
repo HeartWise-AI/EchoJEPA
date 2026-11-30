@@ -308,7 +308,8 @@ def init_module(
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint}")
     
     logger.info(f"Loading checkpoint: {checkpoint}")
-    ckpt = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    # Weights only: a checkpoint holding pickled code is refused, not run.
+    ckpt = torch.load(checkpoint, map_location="cpu", weights_only=True)
     
     # Handle different checkpoint formats
     if "model" in ckpt:

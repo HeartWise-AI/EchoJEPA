@@ -42,7 +42,6 @@ from evals.video_classification_frozen_multi.models import FUSIONS, SlotEncoder,
 from src.datasets.video_dataset import DEFAULT_LOADER_TIMEOUT, _worker_init_fn, dataloader_timeout
 from src.datasets.video_group_dataset import VideoGroupDataset, collate_studies
 from src.utils import wandb_logging
-from src.utils.checkpoint_loader import robust_checkpoint_loader
 from src.utils.distributed import AllReduceSum, any_rank_failed, init_distributed
 from src.utils.logging import AverageMeter, CSVLogger
 from src.utils.wandb_logging import finish_wandb, init_wandb, log_reference, log_scalars
@@ -684,7 +683,7 @@ def load_selected_head(checkpoint_path, classifiers, fingerprint):
     the lowest per-study validation MAE of its epoch, loaded into its classifier in eval mode.
 
     Returns (checkpoint, head index, classifier)."""
-    checkpoint = robust_checkpoint_loader(checkpoint_path, map_location=torch.device("cpu"), weights_only=True)
+    checkpoint = ef.load_probe_checkpoint(checkpoint_path)
     if fingerprint is not None:
         provenance.check_fingerprint(checkpoint.get("fingerprint"), fingerprint, checkpoint_path,
                                      ignore=("settings.world_size",))
