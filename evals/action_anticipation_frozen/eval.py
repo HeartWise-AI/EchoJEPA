@@ -727,7 +727,7 @@ def validate(
 
 def load_checkpoint(device, r_path, classifiers, opt, scaler, val_only=False):
     logger.info(f"read-path: {r_path}")
-    checkpoint = robust_checkpoint_loader(r_path, map_location=torch.device("cpu"))
+    checkpoint = robust_checkpoint_loader(r_path, map_location=torch.device("cpu"), weights_only=True)
 
     # -- loading encoder
     msg = [c.load_state_dict(pd) for c, pd in zip(classifiers, checkpoint["classifiers"])]

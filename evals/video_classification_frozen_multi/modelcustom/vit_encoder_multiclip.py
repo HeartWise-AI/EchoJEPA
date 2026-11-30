@@ -28,7 +28,7 @@ def init_module(
     device=None, # Accepted for compatibility, but handled by to(device) usually
 ):
     logger.info(f"Loading pretrained model from {checkpoint}")
-    checkpoint = torch.load(checkpoint, map_location="cpu")
+    checkpoint = torch.load(checkpoint, map_location="cpu", weights_only=True)
 
     enc_kwargs = model_kwargs["encoder"]
     enc_ckp_key = enc_kwargs.get("checkpoint_key")

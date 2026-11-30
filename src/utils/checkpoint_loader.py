@@ -4,6 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import os
+import pickle
 import random
 import time
 from typing import Any
@@ -17,17 +18,25 @@ logger = get_logger(os.path.basename(__file__))
 
 
 def robust_checkpoint_loader(
-    r_path: str, map_location: MAP_LOCATION = "cpu", max_retries: int = 3, **load_kwargs: Any
+    r_path: str,
+    map_location: MAP_LOCATION = "cpu",
+    max_retries: int = 3,
+    weights_only: bool = True,
+    **load_kwargs: Any,
 ) -> Any:
     """
     Loads a checkpoint from a path, retrying up to max_retries times if the checkpoint is not found.
-    `load_kwargs` go to `torch.load` (e.g. `weights_only=True`, `mmap=True`).
+    The checkpoint is read with `weights_only=True` (tensors and plain containers only), which
+    torch 2.5 does not default to: a file holding anything else, such as pickled code, is refused
+    without retrying. `load_kwargs` go to `torch.load` (e.g. `mmap=True`).
     """
     retries = 0
 
     while retries < max_retries:
         try:
-            return torch.load(r_path, map_location=map_location, **load_kwargs)
+            return torch.load(r_path, map_location=map_location, weights_only=weights_only, **load_kwargs)
+        except pickle.UnpicklingError:
+            raise
         except Exception as e:
             logger.warning(f"Encountered exception when loading checkpoint {e}")
             retries += 1

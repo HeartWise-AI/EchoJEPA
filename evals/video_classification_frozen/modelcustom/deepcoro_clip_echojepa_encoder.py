@@ -49,7 +49,7 @@ def init_module(resolution, frames_per_clip, checkpoint, model_kwargs, wrapper_k
     model = vit.__dict__[model_name](img_size=resolution, num_frames=frames_per_clip, **kwargs)
 
     logger.info(f"Loading the EchoJEPA encoder out of the DeepCORO_CLIP checkpoint {checkpoint}")
-    saved = robust_checkpoint_loader(checkpoint, map_location="cpu")
+    saved = robust_checkpoint_loader(checkpoint, map_location="cpu", weights_only=True)
     state = encoder_state(saved, state_dict_key, encoder_prefix)
     # Strict: a probe must never run on an encoder that only partly loaded.
     model.load_state_dict(state, strict=True)

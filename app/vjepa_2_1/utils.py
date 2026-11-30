@@ -133,7 +133,7 @@ def load_checkpoint(
     `anneal_ckpt` (`is_anneal`) is a new phase, not a resume, and is not checked.
     """
     logger.info(f"Loading {r_path}")
-    checkpoint = robust_checkpoint_loader(r_path, map_location=torch.device("cpu"))
+    checkpoint = robust_checkpoint_loader(r_path, map_location=torch.device("cpu"), weights_only=True)
     if clip_sampling is not None and not is_anneal:
         frame_sampling.check_resume(checkpoint, clip_sampling, r_path)
     needed = ["encoder", "predictor", "opt", "scaler"]
@@ -212,7 +212,7 @@ def load_pretrained_weights(r_path, encoder, predictor, target_encoder, encoder_
     logger.info(f"Initialising weights from {r_path}")
     # Load the checkpoint into CPU memory first rather than immediately putting everything
     # onto the GPU, which is safer (avoid suddenly allocating GPU memory while loading).
-    checkpoint = robust_checkpoint_loader(r_path, map_location=torch.device("cpu"))
+    checkpoint = robust_checkpoint_loader(r_path, map_location=torch.device("cpu"), weights_only=True)
     ema_key = "target_encoder" if "target_encoder" in checkpoint else "ema_encoder"
     if encoder_key == "ema":
         encoder_key = ema_key
@@ -282,7 +282,7 @@ def load_frozen_anchor(r_path, model, encoder_key="ema"):
     pretraining (the online encoder is pulled towards its features so it cannot drift into a
     collapsed solution). Loaded from `r_path` itself, so it is the same on a fresh start and on
     a resume (where the online encoder comes from `latest.pth.tar`)."""
-    checkpoint = robust_checkpoint_loader(r_path, map_location=torch.device("cpu"))
+    checkpoint = robust_checkpoint_loader(r_path, map_location=torch.device("cpu"), weights_only=True)
     if encoder_key == "ema":
         encoder_key = "target_encoder" if "target_encoder" in checkpoint else "ema_encoder"
     state = {k.removeprefix("module."): v for k, v in checkpoint[encoder_key].items()}

@@ -746,7 +746,7 @@ def main(args, resume_preempt=False):
         )
         resuming_training = not is_anneal or resume_anneal
         if anchor_proj is not None:
-            _ck = robust_checkpoint_loader(load_path, map_location=torch.device("cpu"))
+            _ck = robust_checkpoint_loader(load_path, map_location=torch.device("cpu"), weights_only=True)
             if "anchor_proj" not in _ck:
                 raise KeyError(f"{load_path} has no anchor_proj weights.")
             _sd = _ck["anchor_proj"]

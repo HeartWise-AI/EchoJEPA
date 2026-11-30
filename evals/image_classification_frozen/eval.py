@@ -325,7 +325,7 @@ def run_one_epoch(
 
 
 def load_checkpoint(device, r_path, classifiers, opt, scaler, val_only=False):
-    checkpoint = robust_checkpoint_loader(r_path, map_location=torch.device("cpu"))
+    checkpoint = robust_checkpoint_loader(r_path, map_location=torch.device("cpu"), weights_only=True)
     logger.info(f"read-path: {r_path}")
 
     # -- loading encoder
