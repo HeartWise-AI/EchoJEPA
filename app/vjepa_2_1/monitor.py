@@ -850,7 +850,8 @@ class FeatureMonitor:
         if not os.path.exists(self.state_path):
             return
         try:
-            state = torch.load(self.state_path, map_location="cpu", weights_only=False)
+            # Plain values and tensors only: read without unpickling code, as every checkpoint read is.
+            state = torch.load(self.state_path, map_location="cpu", weights_only=True)
         except Exception as e:
             logger.warning(f"Monitor state not read ({type(e).__name__}); starting a new history.")
             return

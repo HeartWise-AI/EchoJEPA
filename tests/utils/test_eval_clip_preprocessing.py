@@ -8,7 +8,6 @@ written before the record read as black and no square."""
 
 import argparse
 import copy
-import importlib.util
 import json
 import os
 import shutil
@@ -48,23 +47,23 @@ class TestOptions(unittest.TestCase):
         self.assertEqual(cp.read(None), {"temporal_padding": "black", "square": None})
         self.assertEqual(cp.read({}), cp.DEFAULTS)
         self.assertEqual(cp.read({"square": True}), {"temporal_padding": "black", "square": "pad"})
-        self.assertEqual(cp.read({"square": False, "temporal_padding": "loop"}),
-                         {"temporal_padding": "loop", "square": None})
+        self.assertEqual(cp.read({"square": False, "temporal_padding": "cycle"}),
+                         {"temporal_padding": "cycle", "square": None})
         for bad in ({"square": "stretch"}, {"temporal_padding": "Loop"}, {"temporal_padding": None}):
             with self.subTest(bad), self.assertRaises(ValueError):
                 cp.read(bad)
 
     def test_only_non_default_values_join_a_fingerprint(self):
         self.assertEqual(cp.non_default(cp.read({})), {})
-        self.assertEqual(cp.non_default(cp.read({"temporal_padding": "loop", "square": "resize"})),
-                         {"temporal_padding": "loop", "square": "resize"})
+        self.assertEqual(cp.non_default(cp.read({"temporal_padding": "cycle", "square": "resize"})),
+                         {"temporal_padding": "cycle", "square": "resize"})
         self.assertEqual(cp.non_default(cp.read({"square": "pad"})), {"square": "pad"})
 
     def test_a_record_without_the_keys_is_the_defaults_and_a_mismatch_is_refused(self):
         self.assertEqual(cp.check_same({"frames_per_clip": 16}, {}, "probe", "keys"), cp.DEFAULTS)
-        retrain = {"square": "resize", "temporal_padding": "loop"}
+        retrain = {"square": "resize", "temporal_padding": "cycle"}
         cp.check_same(retrain, dict(retrain), "probe", "keys")
-        for recorded, current in (({}, {"square": "resize"}), ({"temporal_padding": "loop"}, {}),
+        for recorded, current in (({}, {"square": "resize"}), ({"temporal_padding": "cycle"}, {}),
                                   ({"square": "pad"}, {"square": "resize"})):
             with self.subTest(recorded=recorded, current=current), \
                     self.assertRaisesRegex(ValueError, "clip preprocessing"):
@@ -109,11 +108,11 @@ class TestFrozenProbeLoader(unittest.TestCase):
         for training, views, cls_name in ((True, 1, "VideoTransform"), (False, 1, "VideoTransform"),
                                           (False, 2, "EvalVideoTransform")):
             with self.subTest(training=training, views=views):
-                dataset = self.loader(training=training, views=views, temporal_padding="loop", square="resize")
-                self.assertEqual(dataset.temporal_padding, "loop")
+                dataset = self.loader(training=training, views=views, temporal_padding="cycle", square="resize")
+                self.assertEqual(dataset.temporal_padding, "cycle")
                 self.assertEqual(type(dataset.transform).__name__, cls_name)
                 self.assertEqual(dataset.transform.square, "resize")
-        default, looped = self.item(self.loader()), self.item(self.loader(temporal_padding="loop"))
+        default, looped = self.item(self.loader()), self.item(self.loader(temporal_padding="cycle"))
         self.assertNotIn(-1, looped[2][0].tolist())
         squared = self.item(self.loader(square="resize"))
         self.assertFalse(torch.equal(default[0][0][0], squared[0][0][0]))
@@ -121,17 +120,14 @@ class TestFrozenProbeLoader(unittest.TestCase):
 
 class TestOtherPaths(unittest.TestCase):
 
-    def test_the_multi_clip_probe_uses_the_shared_transforms(self):
+    def test_the_multi_view_probe_uses_the_shared_transforms(self):
+        # The multi-view probe builds its clip transforms with the single-clip probe's `make_transforms`, which
+        # takes `square`.
         from evals.video_classification_frozen import utils as shared
+        from evals.video_classification_frozen_multi import eval as multi
 
-        path = os.path.join(REPO, "evals", "video_classification_frozen_multi", "video_classification_frozen_multi",
-                            "utils.py")
-        spec = importlib.util.spec_from_file_location("multi_clip_probe_utils", path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        self.assertIs(module.make_transforms, shared.make_transforms)
-        self.assertIs(module.EvalVideoTransform, shared.EvalVideoTransform)
-        self.assertEqual(module.make_transforms(training=False, square="pad").square, "pad")
+        self.assertIs(multi.make_transforms, shared.make_transforms)
+        self.assertEqual(shared.make_transforms(training=False, square="pad").square, "pad")
 
     def test_the_hub_preprocessor_passes_square(self):
         from evals.hub.preprocessor import vjepa2_preprocessor
@@ -162,8 +158,8 @@ class TestTokenCache(unittest.TestCase):
         a, b = default[0], explicit[0]
         self.assertTrue(torch.equal(a[1], b[1]) and torch.equal(a[2], b[2]))
         self.assertIn(-1, a[2].tolist())
-        looped = btc.ClipReader([path], {**data, "temporal_padding": "loop", "square": "resize"})
-        self.assertEqual((looped.loader.temporal_padding, looped.transform.square), ("loop", "resize"))
+        looped = btc.ClipReader([path], {**data, "temporal_padding": "cycle", "square": "resize"})
+        self.assertEqual((looped.loader.temporal_padding, looped.transform.square), ("cycle", "resize"))
         _, clip, indices = looped[0]
         self.assertNotIn(-1, indices.tolist())
         self.assertFalse(torch.equal(clip, a[1]))
@@ -184,19 +180,23 @@ class TestTokenCache(unittest.TestCase):
         clips = os.path.join(self.tmp, "clips.csv")
         pd.DataFrame({"study_id": ["s0", "s1"], "clip_id": ["c-0", "c-1"], "split": "train"}).to_csv(clips, index=False)
         args = self.args(clips)
+        # The defaults are not written (as for main's other options), so earlier caches keep their records; read
+        # back, a missing key is the default.
         default = btc.provenance(self.config(), args, 2, 0)
-        self.assertEqual((default["data"]["temporal_padding"], default["data"]["square"]), ("black", None))
-        looped = btc.provenance(self.config(temporal_padding="loop", square=True), args, 2, 0)
-        self.assertEqual((looped["data"]["temporal_padding"], looped["data"]["square"]), ("loop", "pad"))
+        self.assertNotIn("temporal_padding", default["data"])
+        self.assertNotIn("square", default["data"])
+        self.assertEqual(btc.cache_preprocessing({"provenance": default}), {"temporal_padding": "black", "square": None})
+        looped = btc.provenance(self.config(temporal_padding="cycle", square=True), args, 2, 0)
+        self.assertEqual((looped["data"]["temporal_padding"], looped["data"]["square"]), ("cycle", "pad"))
 
         from tests.models.test_radar_token_cache_build import Encoder, Reader
-        btc.encode(self.config(temporal_padding="loop", square="resize"), args,
+        btc.encode(self.config(temporal_padding="cycle", square="resize"), args,
                    make_encoder=lambda config, device: Encoder(), make_reader=Reader)
         with self.assertRaisesRegex(ValueError, "other settings"):
             btc.merge(self.config(), args)
-        btc.merge(self.config(temporal_padding="loop", square="resize"), args)
+        btc.merge(self.config(temporal_padding="cycle", square="resize"), args)
         meta = TokenCache(args.out).meta
-        self.assertEqual(btc.cache_preprocessing(meta), {"temporal_padding": "loop", "square": "resize"})
+        self.assertEqual(btc.cache_preprocessing(meta), {"temporal_padding": "cycle", "square": "resize"})
 
     def test_caches_without_the_record_read_as_the_defaults(self):
         old = {"provenance": {"data": {"frames_per_clip": 16, "frame_step": 2}}}
@@ -204,7 +204,7 @@ class TestTokenCache(unittest.TestCase):
             self.assertEqual(btc.cache_preprocessing(meta), cp.DEFAULTS)
         new_default = {"provenance": {"data": {"temporal_padding": "black", "square": None}}}
         btc.check_same_preprocessing(new_default, old, "The cache")
-        looped = {"provenance": {"data": {"temporal_padding": "loop", "square": "resize"}}}
+        looped = {"provenance": {"data": {"temporal_padding": "cycle", "square": "resize"}}}
         with self.assertRaisesRegex(ValueError, "clip preprocessing"):
             btc.check_same_preprocessing(looped, old, "The evaluation token cache")
         with self.assertRaisesRegex(ValueError, "clip preprocessing"):
@@ -245,7 +245,7 @@ class TestRadarConsumers(unittest.TestCase):
                       "lvef": [30 + 3 * i for i in range(len(studies))],
                       "av_grade": [i % 3 for i in range(len(studies))]}).to_csv(cls.labels, index=False)
         cls.looped = copy_cache(cls.paths["cache_dir"], os.path.join(cls.root, "looped"),
-                                {"data": {"temporal_padding": "loop", "square": None}})
+                                {"data": {"temporal_padding": "cycle", "square": None}})
         cls.recorded_default = copy_cache(cls.paths["cache_dir"], os.path.join(cls.root, "recorded"),
                                           {"data": {"temporal_padding": "black", "square": None}})
 

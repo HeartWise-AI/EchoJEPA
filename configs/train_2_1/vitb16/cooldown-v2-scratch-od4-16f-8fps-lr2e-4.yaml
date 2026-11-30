@@ -32,7 +32,7 @@ data:
   pin_mem: true
   # Short videos are played in a loop (real frames repeated at the same step), not padded with
   # black frames. The production branch also had loader_timeout: 900, which main does not read yet.
-  temporal_padding: loop
+  temporal_padding: cycle
 
 data_aug:
   auto_augment: false
@@ -46,7 +46,7 @@ data_aug:
   - 1.0
   reprob: 0.0
   square: resize            # frames resized to a square, then cropped (published EchoJEPA preprocessing).
-  # Probes and token caches of this encoder must use the same square: resize and temporal_padding: loop.
+  # Probes and token caches of this encoder must use the same square: resize and temporal_padding: cycle.
 
 loss:
   loss_exp: 1.0

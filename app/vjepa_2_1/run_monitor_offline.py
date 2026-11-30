@@ -56,6 +56,7 @@ from app.vjepa_2_1.monitor import (
     count_in_manifests,
     wandb_payload,
 )
+from src.datasets.video_dataset import TEMPORAL_PADDING_POLICIES
 
 logger = logging.getLogger("run_monitor_offline")
 
@@ -359,7 +360,7 @@ def parse_args(argv=None):
     # Preprocessing: required, so an old run is never measured with a new run's preprocessing by default.
     p.add_argument("--fps", type=int, required=True)
     p.add_argument("--frames", type=int, required=True)
-    p.add_argument("--temporal-padding", choices=("black", "loop"), required=True)
+    p.add_argument("--temporal-padding", choices=TEMPORAL_PADDING_POLICIES, required=True)
     p.add_argument("--square", choices=sorted(SQUARE_CHOICES), required=True)
     p.add_argument("--batch-size", type=int, default=32, help="clips per GPU")
     p.add_argument("--num-workers", type=int, default=8)

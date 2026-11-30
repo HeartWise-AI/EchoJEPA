@@ -1,7 +1,7 @@
 # configs/eval/vitb16/lvef-a4c-224px-16f-loop-square.yaml
 #
 # Example: the frozen LVEF probe (configs/eval/vitb16/lvef-a4c-224px-16f.yaml) for an encoder pretrained with
-# `data.temporal_padding: loop` and `data_aug.square: resize` (configs/train_2_1/vitb16/pretrain-v2-*.yaml). The two
+# `data.temporal_padding: cycle` and `data_aug.square: resize` (configs/train_2_1/vitb16/pretrain-v2-*.yaml). The two
 # keys under `experiment.data` make the probe read clips as that encoder saw them: a video shorter than the clip is
 # played in a loop instead of padded with black frames, and every frame is resized to a square (side = long side)
 # before the training crop and the evaluation resize and centre crop. Left out, they are `black` and null: every
@@ -47,7 +47,7 @@ experiment:
     target_std: null                              # from `probe_info.json`.
     video_index: /your_probe_manifests/video_index.csv  # each video's study and patient, for study-level metrics.
     # Clip preprocessing: as the encoder was pretrained (evals/clip_preprocessing.py).
-    temporal_padding: loop                        # black (default) or loop.
+    temporal_padding: cycle                        # black (default), loop or cycle.
     square: resize                                # null (default), pad or resize.
 
   evaluation:

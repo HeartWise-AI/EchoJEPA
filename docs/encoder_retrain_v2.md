@@ -325,7 +325,7 @@ Each cooldown resumes its pretraining `latest.pth.tar` and runs 6,000 steps.
 
 ## 10. Offline monitor scoring and frozen-probe selection
 
-Run the monitor on the saved v2 checkpoints with the **v2** preprocessing: fps 8, 16 frames, loop padding, square
+Run the monitor on the saved v2 checkpoints with the **v2** preprocessing: fps 8, 16 frames, cycle padding, square
 resize. Pretraining checkpoints are `e5` … `e100` (epoch × 400 updates). The cooldown `latest` is step
 40,000 + 6,000.
 
@@ -333,7 +333,7 @@ resize. Pretraining checkpoints are `e5` … `e100` (epoch × 400 updates). The 
 A=v2-scratch-od4-16f-8fps-lr2e-4
 torchrun --nproc_per_node=4 -m app.vjepa_2_1.run_monitor_offline \
     --config $R/configs/pretrain-$A.yaml --ipe 400 \
-    --fps 8 --frames 16 --temporal-padding loop --square resize \
+    --fps 8 --frames 16 --temporal-padding cycle --square resize \
     --clips $R/monitor/v1/monitor_clips.csv --labels $R/monitor/v1/monitor_labels.csv \
     --exclusion $R/exclusion/v1/exclusion_patients.csv \
     $(for e in $(seq 5 5 100); do echo --checkpoint $R/runs/pretrain/$A/e$e.pth.tar; done) \
@@ -344,7 +344,7 @@ torchrun --nproc_per_node=4 -m app.vjepa_2_1.run_monitor_offline \
 The monitor tracks trends; it does not select a checkpoint. Selection uses frozen probes on **validation** only.
 Each probe is launched with `$PY -m evals.main --fname <probe config> --devices cuda:0 cuda:1 cuda:2 cuda:3`. Start
 from `configs/eval/vitb16/lvef-a4c-224px-16f-loop-square.yaml` and `study_multitask-loop-square.yaml`: they read
-clips with `temporal_padding: loop` and `square: resize`, as the encoder saw them. Fill their `/your_...` paths and
+clips with `temporal_padding: cycle` and `square: resize`, as the encoder saw them. Fill their `/your_...` paths and
 set `model_kwargs.checkpoint` to the checkpoint being probed. The protocol is in `docs/study_multitask_probe.md`.
 Which checkpoints to probe, which probes to use, and the probe clip settings for the 32-frame arms are open. The test
 split stays untouched until the selection protocol is frozen.

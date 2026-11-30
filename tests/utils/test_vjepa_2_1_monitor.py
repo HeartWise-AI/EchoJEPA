@@ -589,7 +589,7 @@ class TestRetrainConfigsMonitor(unittest.TestCase):
             with self.subTest(config=os.path.basename(name)):
                 with open(name) as f:
                     cfg = yaml.safe_load(f)
-                self.assertEqual(cfg["data"]["temporal_padding"], "loop")
+                self.assertEqual(cfg["data"]["temporal_padding"], "cycle")
                 self.assertEqual(cfg["data_aug"]["square"], "resize")  # the monitor clips get it too
                 m = cfg["diagnostics"]["monitor"]
                 self.assertTrue(m["enabled"])

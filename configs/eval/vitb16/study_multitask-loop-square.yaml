@@ -1,7 +1,7 @@
 # configs/eval/vitb16/study_multitask-loop-square.yaml
 #
 # Example: the study-level multi-task probe (configs/eval/vitl/study_multitask_deepecho.yaml, a few of its heads) for
-# an encoder pretrained with `data.temporal_padding: loop` and `data_aug.square: resize`
+# an encoder pretrained with `data.temporal_padding: cycle` and `data_aug.square: resize`
 # (configs/train_2_1/vitb16/pretrain-v2-*.yaml). The two keys under `experiment.data` make every clip of every study
 # read as that encoder saw it: short videos played in a loop, frames resized to a square before the crop. Left out,
 # they are `black` and null, as every existing config. A probe records non-default values in its fingerprint and
@@ -42,7 +42,7 @@ experiment:
     frame_step: 2
     resolution: 224
     # Clip preprocessing: as the encoder was pretrained (evals/clip_preprocessing.py).
-    temporal_padding: loop                        # black (default) or loop.
+    temporal_padding: cycle                        # black (default), loop or cycle.
     square: resize                                # null (default), pad or resize.
 
   encoder:

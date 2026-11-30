@@ -34,6 +34,21 @@ caption (B-mode and Doppler statements) when the study's bag holds a clip and a 
 only input is a still and that has no Doppler caption gets none: B-mode statements are never trained against stills
 alone.
 Without `stills`, `full` rows are never read and items are those of v0.
+
+Colour-flow captions (optional, `color_flow_captions`, off by default): rows of scope `color_flow`
+(`build_radar_captions_merged.py --regurgitation-grade-valves`: a valve's B-mode sentences and its regurgitation
+grade) are read. A structure whose bag holds a colour-flow clip routed to it (`acquisition` = `color_flow`, a view
+of its routing) gets its `color_flow` caption where it would get its `bmode` one; without such a clip, or without such
+a row, it keeps the `bmode` caption. A regurgitation grade is thus trained only against a bag that can show the jet.
+Off, `color_flow` rows are refused as before (a table built with the option needs it on).
+
+View prefix (optional, `view_prefix`: a `src.models.radar.view_prefix.ViewPhrases`; clip-only runs): each caption
+slot holds the caption after the prefix naming the views of the bag's clips that feed the structure ("Apical
+four-chamber view. <caption>"), and its caption id is that of (prefix, caption), so exact-caption positives need the
+same views and the same caption. A structure that no clip of the bag feeds (never a trained row) keeps its caption
+unprefixed. `view_prefixes(index)` gives the prefixes of an item without reading its tokens (zero-shot prompts are
+prefixed with them) and `prefixed_texts()` every text an item can hold (a frozen caption encoder encodes them before
+training). Without it, items are unchanged.
 """
 
 import hashlib
@@ -47,16 +62,18 @@ import torch
 from src.datasets.radar_stills import STILL_ITEM_KEYS
 from src.datasets.study_bags import bag_record, check_study_ids, choose_bag, evaluation_rng, training_rng
 from src.models.radar.routing import evidence_scope, finding_scope
+from src.models.radar.view_prefix import prefixed, prefixed_caption_id
 
 NORMALITY = ("normal", "abnormal", "unknown")
 SCOPES = ("bmode", "full", "doppler")
+COLOR_FLOW = "color_flow"      # the clip table's acquisition class and the caption scope of `color_flow_captions`
 
 
 class RadarStudyDataset(torch.utils.data.Dataset):
 
     def __init__(self, clips, captions, routing, cache, num_clips=12, selection="view_balanced", training=True,
                  seed=0, eval_seed=0, eval_bag_index=0, acquisition_classes=("bmode", "color_flow"),
-                 normal_fraction=1.0, stills=None):
+                 normal_fraction=1.0, stills=None, view_prefix=None, color_flow_captions=False):
         if not 0.0 < normal_fraction <= 1.0:
             raise ValueError(f"normal_fraction must be in (0, 1], got {normal_fraction}.")
         self.normal_fraction = float(normal_fraction)
@@ -71,6 +88,7 @@ class RadarStudyDataset(torch.utils.data.Dataset):
         self.eval_bag_index = eval_bag_index
         self.epoch = 0
         self.acquisition_classes = tuple(acquisition_classes)
+        self.color_flow_captions = bool(color_flow_captions)
         for column in ("study_id", "clip_id", "view", "acquisition"):
             if column not in clips.columns:
                 raise ValueError(f"clips needs a {column!r} column.")
@@ -82,6 +100,9 @@ class RadarStudyDataset(torch.utils.data.Dataset):
         if clips.clip_id.astype(str).duplicated().any():
             raise ValueError("A clip appears twice in the clip table.")
         self.stills = stills
+        if view_prefix is not None and stills is not None:
+            raise ValueError("view_prefix names the views of a bag's clips; it is defined for clip-only runs.")
+        self.view_prefix = view_prefix
         by_study = {study_id: sorted(zip(rows.clip_id.astype(str), rows.view.astype(str),
                                          rows.acquisition.astype(str)))
                     for study_id, rows in clips.groupby(clips.study_id.astype(str), sort=True)}
@@ -93,7 +114,8 @@ class RadarStudyDataset(torch.utils.data.Dataset):
         captions = captions[captions.structure.isin(self.structures)]
         if "scope" not in captions.columns:
             captions = captions.assign(scope="bmode")
-        bad_scope = {s for s in set(captions.scope) - set(SCOPES)
+        scopes = SCOPES + ((COLOR_FLOW,) if self.color_flow_captions else ())
+        bad_scope = {s for s in set(captions.scope) - set(scopes)
                      if not str(s).startswith(("ev:", "full:", "doppler:"))}
         if bad_scope:
             raise ValueError(f"scope must be one of {SCOPES}, got {sorted(bad_scope)}.")
@@ -101,7 +123,7 @@ class RadarStudyDataset(torch.utils.data.Dataset):
         self.structured = {s.name for s in routing.structures if s.caption_source == "structured"}
         self.by_finding = {s.name for s in routing.structures if s.finding_support}
         if stills is None:
-            captions = captions[captions.scope == "bmode"]
+            captions = captions[captions.scope.isin(("bmode", COLOR_FLOW))]
         if captions.duplicated(["study_id", "structure", "scope"]).any():
             raise ValueError("A (study, structure) has more than one caption.")
         unknown = set(captions.study_id.astype(str)) - known
@@ -169,12 +191,57 @@ class RadarStudyDataset(torch.utils.data.Dataset):
         fields = self.routing.structure(name).supported_fields(self._still_tags(still, s))
         return evidence_scope(fields) if fields else None
 
+    def _choose(self, clips, rng):
+        """The bag: (clip_id, view, acquisition) of the chosen clips, in slot order."""
+        by_id = {clip[0]: clip for clip in clips}
+        return [by_id[c] for c in choose_bag([(c, v) for c, v, _ in clips], self.num_clips, self.selection, rng,
+                                             self.routing.view_families)]
+
+    def _prefixes(self, chosen, eligible):
+        """Per trained structure, the prefix naming the views of the bag's clips that feed it (`eligible` [S, C])."""
+        return [self.view_prefix.prefix(chosen[c][1] for c in range(len(chosen)) if bool(eligible[s, c]))
+                for s in range(len(self.structures))]
+
+    def view_prefixes(self, index):
+        """The view prefix of each trained structure in item `index`'s bag (this epoch, or this evaluation bag),
+        without reading tokens; "" for a structure that no clip of the bag feeds."""
+        if self.view_prefix is None:
+            raise ValueError("This dataset has no view_prefix.")
+        study_id, clips = self.studies[index]
+        chosen = self._choose(clips, self._rng(study_id))
+        view_ids = torch.full((self.num_clips,), -1, dtype=torch.long)
+        clip_valid = torch.zeros(self.num_clips, dtype=torch.bool)
+        for slot, (_, view, _) in enumerate(chosen):
+            view_ids[slot], clip_valid[slot] = self.routing.view_index(view), True
+        eligible = self.routing.clip_eligibility(view_ids[None], clip_valid[None], self.structures)[0]
+        return self._prefixes(chosen, eligible)
+
+    def prefixed_texts(self):
+        """Every caption text an item of this split can hold, in any epoch: each caption after every prefix its
+        study's bags can give the structure (`ViewPhrases.possible_prefixes`), and as written (the slot of a
+        structure that no clip of the bag feeds keeps its caption unprefixed; that row is never trained, but its
+        text is still tokenized)."""
+        if self.view_prefix is None:
+            raise ValueError("This dataset has no view_prefix.")
+        views = {name: self.routing.structure(name).views for name in self.structures}
+        texts = set()
+        for study_id, clips in self.studies:
+            clip_views = [v for _, v, _ in clips]
+            for name in self.structures:
+                for scope in ("bmode", COLOR_FLOW):
+                    entry = self.captions.get((study_id, name, scope))
+                    if entry is None:
+                        continue
+                    texts.add(entry[0])
+                    for prefix in self.view_prefix.possible_prefixes(clip_views, views[name], self.num_clips,
+                                                                     self.selection):
+                        texts.add(prefixed(prefix, entry[0]))
+        return texts
+
     def __getitem__(self, index):
         study_id, clips = self.studies[index]
-        by_id = {clip[0]: clip for clip in clips}
         rng = self._rng(study_id)
-        chosen = [by_id[c] for c in choose_bag([(c, v) for c, v, _ in clips], self.num_clips, self.selection,
-                                               rng, self.routing.view_families)]
+        chosen = self._choose(clips, rng)
         C, S = self.num_clips, len(self.structures)
         L, D = self.cache.shape
         tokens = torch.zeros(C, L, D)
@@ -188,8 +255,12 @@ class RadarStudyDataset(torch.utils.data.Dataset):
             acquisition_ids[slot] = (self.acquisition_classes.index(acquisition)
                                      if acquisition in self.acquisition_classes else -1)
         eligible = self.routing.clip_eligibility(view_ids[None], clip_valid[None], self.structures)[0]
+        color = torch.tensor([acquisition == COLOR_FLOW for _, _, acquisition in chosen]
+                             + [False] * (C - len(chosen)), dtype=torch.bool)
+        color_eligible = (eligible & color[None, :]).any(dim=1)
         still = self.stills.item(study_id, rng) if self.stills is not None else {}
         has_still = still["still_eligible"].any(dim=-1) if still else torch.zeros(S, dtype=torch.bool)
+        prefixes = self._prefixes(chosen, eligible) if self.view_prefix is not None else [""] * S
         texts, ids = [""] * S, torch.zeros(S, dtype=torch.long)
         has_caption = torch.zeros(S, dtype=torch.bool)
         normal, abnormal = torch.zeros(S, dtype=torch.bool), torch.zeros(S, dtype=torch.bool)
@@ -200,13 +271,17 @@ class RadarStudyDataset(torch.utils.data.Dataset):
                 scope = self._finding_scope(name, bool(eligible[s].any()), still, s)
             else:
                 scope = self._scope(name, bool(eligible[s].any()), bool(has_still[s]))
-            entry = self.captions.get((study_id, name, scope))
+            entry = None
+            if scope == "bmode" and self.color_flow_captions and color_eligible[s]:
+                entry = self.captions.get((study_id, name, COLOR_FLOW))
+            if entry is None:
+                entry = self.captions.get((study_id, name, scope))
             if entry is None and eligible[s].any():
                 entry = self.captions.get((study_id, name, "bmode"))
             if entry is not None and self._left_out(study_id, name, entry[2]):
                 entry = None
             if entry is not None:
-                texts[s], ids[s] = entry[0], entry[1]
+                texts[s], ids[s] = prefixed(prefixes[s], entry[0]), prefixed_caption_id(entry[1], prefixes[s])
                 has_caption[s] = True
                 normal[s], abnormal[s] = entry[2] == "normal", entry[2] == "abnormal"
         return {"study_id": study_id, "clip_ids": [c for c, _, _ in chosen], "tokens": tokens,

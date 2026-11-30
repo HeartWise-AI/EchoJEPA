@@ -4,7 +4,7 @@
 feeds clips to a frozen encoder (frozen probes, the study probe, the RADAR token cache), so that the probe or cache
 reads clips as the encoder saw them in pretraining.
 
-- `temporal_padding`: "black" (default) or "loop", how a clip is filled when its video is too short
+- `temporal_padding`: "black" (default), "loop" or "cycle", how a clip is filled when its video is too short
   (`src.datasets.video_dataset.VideoDataset`).
 - `square`: null (default), "pad" (true means pad) or "resize", how a frame is made square before any crop or resize
   (`src.datasets.utils.video.transforms.square_frames`).

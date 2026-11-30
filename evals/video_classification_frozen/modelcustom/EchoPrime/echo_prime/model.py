@@ -38,7 +38,7 @@ class EchoPrime:
         utils.initialize_language(lang)
         
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        checkpoint = torch.load("model_data/weights/echo_prime_encoder.pt",map_location=device)
+        checkpoint = torch.load("model_data/weights/echo_prime_encoder.pt",map_location=device, weights_only=True)
         echo_encoder = torchvision.models.video.mvit_v2_s()
         echo_encoder.head[-1] = torch.nn.Linear(echo_encoder.head[-1].in_features, 512)
         echo_encoder.load_state_dict(checkpoint)
@@ -47,7 +47,7 @@ class EchoPrime:
         for param in echo_encoder.parameters():
             param.requires_grad = False
             
-        vc_state_dict = torch.load("model_data/weights/view_classifier.pt")
+        vc_state_dict = torch.load("model_data/weights/view_classifier.pt", weights_only=True)
         view_classifier = torchvision.models.convnext_base()
         view_classifier.classifier[-1] = torch.nn.Linear(
             view_classifier.classifier[-1].in_features, 11
@@ -76,8 +76,8 @@ class EchoPrime:
     
         # Load candidate reports
         self.candidate_studies=list(pd.read_csv("model_data/candidates_data/candidate_studies.csv")['Study'])
-        candidate_embeddings_p1=torch.load("model_data/candidates_data/candidate_embeddings_p1.pt")
-        candidate_embeddings_p2=torch.load("model_data/candidates_data/candidate_embeddings_p2.pt")
+        candidate_embeddings_p1=torch.load("model_data/candidates_data/candidate_embeddings_p1.pt", weights_only=True)
+        candidate_embeddings_p2=torch.load("model_data/candidates_data/candidate_embeddings_p2.pt", weights_only=True)
         self.candidate_embeddings=torch.cat((candidate_embeddings_p1,candidate_embeddings_p2),dim=0)
         candidate_reports=pd.read_pickle("model_data/candidates_data/candidate_reports.pkl")
         self.candidate_reports = [utils.phrase_decode(vec_phr) for vec_phr in tqdm(candidate_reports)]

@@ -19,7 +19,7 @@ from evals.video_classification_frozen import eval as ef_probe
 from tests.utils import test_probe_smoke as ef_smoke
 from tests.utils import test_study_probe_smoke as study_smoke
 
-RETRAIN = {"temporal_padding": "loop", "square": "resize"}
+RETRAIN = {"temporal_padding": "cycle", "square": "resize"}
 
 
 def fixture_of(base):
@@ -55,7 +55,7 @@ class TestEfProbePreprocessing(_EfFixture):
             self.assertNotIn(key, best["fingerprint"]["settings"]["clips"])
         with open(os.path.join(folder, "run_info.json")) as f:
             self.assertEqual(json.load(f)["preprocessing"], {"temporal_padding": "black", "square": None})
-        for data in ({"temporal_padding": "loop"}, {"square": "pad"}):
+        for data in ({"temporal_padding": "cycle"}, {"square": "pad"}):
             for mode in ("test_only", "val_only"):
                 with self.subTest(data=data, mode=mode), self.on_cpu(), \
                         self.assertRaisesRegex(ValueError, "clip preprocessing"):

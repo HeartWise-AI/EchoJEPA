@@ -176,7 +176,7 @@ def main(args):
         if args.model_dir_path != '':
             chkpts = [f for f in os.listdir(args.model_dir_path) if f.endswith('.pt')]
             idx = np.argmax([int(f.split('.')[0].split('-')[-1]) for f in chkpts])
-            chkpt = torch.load(os.path.join(args.model_dir_path, chkpts[idx]), map_location='cpu')
+            chkpt = torch.load(os.path.join(args.model_dir_path, chkpts[idx]), map_location='cpu', weights_only=True)
 
             msg = model.load_state_dict(chkpt['weights'], strict=False)
             print(f'Loading best weights...')

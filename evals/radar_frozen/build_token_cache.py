@@ -2,11 +2,27 @@
 
 """Write the token cache RADAR trains on: the frozen encoder's tokens of every clip of one clip table.
 
-Each clip is read as the study probe reads it at evaluation: the first `frames_per_clip` frames at `frame_step`
-(a short video is padded with black frames, or with `data.temporal_padding: loop` played in a loop from its first
-frame), with `data.square` (pad or resize) made square, then resized and centre-cropped to `resolution`, no
-augmentation. Set both as the encoder was pretrained (`evals/clip_preprocessing.py`); the cache's meta records them,
-and RADAR's evaluation and validation refuse a cache read with other preprocessing than the training cache. The encoder
+Each clip is read as the study probe reads it at evaluation: the first `frames_per_clip` frames at `frame_step`, or at
+`fps` (with `fractional_frame_step: true` at the exact rate, src/datasets/utils/frame_sampling.py); a short video is
+filled as `data.temporal_padding` says (default black frames; `loop` or `cycle`, see `VideoDataset`). With
+`data.square` (pad or resize) each frame is first made square. Clips are resized and centre-cropped to `resolution`,
+no augmentation. Set `temporal_padding` and `square` as the encoder was pretrained (`evals/clip_preprocessing.py`);
+the cache's meta records them when not the default, and RADAR's evaluation and validation refuse a cache read with
+other preprocessing than the training cache. With
+`data.spatial: full_squash` the centre crop is dropped instead: every frame is resized to `resolution` x `resolution`
+(the same bilinear resize, aspect not kept), so the whole frame is encoded, as in the 224 x 224 squashed videos
+EchoJEPA was pretrained on; the default `resize_centre_crop` keeps the short side's central 224/256 and less of the
+long side. The setting is recorded in the provenance (`transform: eval_full_squash`); it is not combined with
+`data.square`.
+`data.resize` (only with `full_squash`) picks that resize: `bilinear` (default, the tokens of every earlier cache:
+the repository's `video_transforms.Resize`, which on decoded frames is `cv2.resize` with INTER_LINEAR, NOT antialiased,
+so a 636 x 434 or 1016 x 708 frame aliases at 224 x 224), `bicubic_aa` or `bilinear_aa` (`torch.nn.functional.
+interpolate` with antialiasing on the uint8 frames, rounded back to uint8). `bicubic_aa` is the closest to the videos
+EchoJEPA was pretrained on, which ffmpeg's `scale=224:224` made (bicubic, filtered when downscaling). A non-default
+resize is recorded in the transform name (`eval_full_squash_bicubic_aa`). Clips are read by the dataset loader, which
+undoes the legacy YBR colour swap of the archive's MP4 files unless ECHOJEPA_LEGACY_YBR_FIX=0
+(`src.datasets.utils.color_order`); whether the fix was on is recorded in the provenance (`legacy_ybr_fix`), so
+chunks decoded both ways never merge into one cache. The encoder
 is the probe's (`evals.video_classification_frozen.models.init_module`), run without gradients. One clip gives
 `prod(token_grid)` tokens, stored by `src.datasets.radar_token_cache`.
 
@@ -25,9 +41,10 @@ Two stages, so that several GPUs can share the work and an interrupted run loses
 
 `<out>` must be outside the repository: clip ids are file paths. Nothing printed names a clip or a study.
 
-Config (YAML): encoder {checkpoint, module_name, pretrain_kwargs, wrapper_kwargs}; data {frames_per_clip, frame_step,
-resolution, normalization, temporal_padding (default black), square (default null)}; cache {token_grid, embed_dim,
-dtype, use_bfloat16}. `--checkpoint` overrides encoder.checkpoint.
+Config (YAML): encoder {checkpoint, module_name, pretrain_kwargs, wrapper_kwargs}; data {frames_per_clip, frame_step
+or fps or clip_duration, fractional_frame_step, resolution, normalization, spatial, resize, temporal_padding (default
+black), square (default null)}; cache {token_grid, embed_dim, dtype, use_bfloat16}. `--checkpoint` overrides
+encoder.checkpoint.
 
 Usage (one process per GPU, then once):
     CUDA_VISIBLE_DEVICES=0 python -m evals.radar_frozen.build_token_cache encode --config <yaml> --clips <table> \\
@@ -49,12 +66,31 @@ import yaml
 
 from evals import clip_preprocessing
 from src.datasets.radar_study_dataset import file_sha256, read_table
-from src.datasets.radar_token_cache import TokenCache, TokenCacheWriter
+from src.datasets.utils import color_order
+from src.datasets.radar_token_cache import TokenCache, TokenCacheWriter, move_file, write_file
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEFAULT_NORMALIZATION = ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
 EXCLUDE_COLUMNS = ("avi_path", "video_path", "clip_id")
 CACHE_VERSION = 1    # raise when a change here alters the tokens a given config writes
+SPATIAL = {"resize_centre_crop": "eval", "full_squash": "eval_full_squash"}   # data.spatial -> provenance transform
+RESIZES = ("bilinear", "bicubic_aa", "bilinear_aa")     # data.resize (full_squash only); bilinear = earlier caches
+
+
+def spatial_transform(data):
+    """The provenance name of `data.spatial` (default `resize_centre_crop`, the probe's eval transform) and, when not
+    the default, of `data.resize` (`eval_full_squash_bicubic_aa`)."""
+    spatial = data.get("spatial", "resize_centre_crop")
+    if spatial not in SPATIAL:
+        raise ValueError(f"Unknown data.spatial {spatial!r} (one of {sorted(SPATIAL)}).")
+    resize = data.get("resize", "bilinear")
+    if resize not in RESIZES:
+        raise ValueError(f"Unknown data.resize {resize!r} (one of {RESIZES}).")
+    if resize == "bilinear":
+        return SPATIAL[spatial]
+    if spatial != "full_squash":
+        raise ValueError("data.resize applies only to data.spatial: full_squash.")
+    return f"{SPATIAL[spatial]}_{resize}"
 
 
 def cache_preprocessing(meta):
@@ -107,6 +143,15 @@ def _commit():
         return None
 
 
+def clip_timing(data):
+    """The clip loader's timing options from the config's data section: `frame_step` (default 2), or `fps` /
+    `clip_duration` instead, and `fractional_frame_step` (default off)."""
+    fps, duration = data.get("fps"), data.get("clip_duration")
+    frame_step = None if (fps is not None or duration is not None) else data.get("frame_step", 2)
+    return {"frame_step": frame_step, "duration": duration, "fps": fps,
+            "fractional_frame_step": bool(data.get("fractional_frame_step", False))}
+
+
 def provenance(config, args, n_clips, n_excluded):
     """What fixes the tokens: every chunk of one cache must carry the same record."""
     enc, data = config["encoder"], config.get("data", {})
@@ -117,15 +162,24 @@ def provenance(config, args, n_clips, n_excluded):
         "data": {"frames_per_clip": int(data.get("frames_per_clip", 16)), "frame_step": data.get("frame_step", 2),
                  "resolution": int(data.get("resolution", 224)),
                  "normalization": data.get("normalization") or DEFAULT_NORMALIZATION,
-                 "clip_sampling": "first_window", "transform": "eval",
-                 # always recorded, also on the defaults; a cache written before these keys used black and no square.
-                 **clip_preprocessing.read(data)},
+                 "clip_sampling": "first_window", "transform": spatial_transform(data),
+                 # only when not the default (black, no square), as `cache_preprocessing` reads a missing key.
+                 **clip_preprocessing.non_default(clip_preprocessing.read(data))},
         "use_bfloat16": bool(config["cache"].get("use_bfloat16", True)),
         "clips_sha256": file_sha256(args.clips), "split": args.split,
         "exclude_sha256": sorted(file_sha256(e) for e in args.exclude),
         "clips": n_clips, "excluded": n_excluded, "chunks": args.chunks,
         "builder_sha256": file_sha256(os.path.abspath(__file__)), "commit": _commit(),
+        "legacy_ybr_fix": color_order._enabled(),
     }
+    timing = clip_timing(data)
+    # Recorded only when set, so the records of caches written before these options stay as they were.
+    for key, value in (("fps", timing["fps"]), ("clip_duration", timing["duration"])):
+        if value is not None:
+            record["data"][key] = value
+            record["data"]["frame_step"] = None
+    if timing["fractional_frame_step"]:
+        record["data"]["fractional_frame_step"] = True
     return json.loads(json.dumps(record))    # as meta.json gives it back (tuples become lists)
 
 
@@ -138,12 +192,18 @@ class ClipReader(torch.utils.data.Dataset):
         self.clip_ids = list(clip_ids)
         self.frames = int(data.get("frames_per_clip", 16))
         preprocessing = clip_preprocessing.read(data)
-        self.loader = make_clip_loader(self.frames, data.get("frame_step", 2), random_clip_sampling=False,
+        self.loader = make_clip_loader(self.frames, **clip_timing(data), random_clip_sampling=False,
                                        temporal_padding=preprocessing["temporal_padding"])
-        self.transform = make_transforms(training=False, crop_size=int(data.get("resolution", 224)),
-                                         num_views_per_clip=1,
-                                         normalize=data.get("normalization") or DEFAULT_NORMALIZATION,
-                                         square=preprocessing["square"])
+        resolution = int(data.get("resolution", 224))
+        normalization = data.get("normalization") or DEFAULT_NORMALIZATION
+        self.squash = spatial_transform(data) != "eval"     # (an attribute, not a closure: workers pickle the reader)
+        if self.squash:
+            if preprocessing["square"] is not None:
+                raise ValueError("data.square is not combined with data.spatial: full_squash.")
+            self.transform = full_squash_transform(resolution, normalization, data.get("resize", "bilinear"))
+        else:
+            self.transform = make_transforms(training=False, crop_size=resolution, num_views_per_clip=1,
+                                             normalize=normalization, square=preprocessing["square"])
 
     def __len__(self):
         return len(self.clip_ids)
@@ -152,7 +212,44 @@ class ClipReader(torch.utils.data.Dataset):
         buffer, indices = self.loader.loadvideo_decord(self.clip_ids[i], self.frames)
         if buffer is None or len(buffer) == 0:
             return i, None, None
-        return i, self.transform(buffer[:self.frames])[0], torch.as_tensor(np.asarray(indices[0], dtype=np.int64))
+        clip = self.transform(buffer[:self.frames])
+        return i, clip if self.squash else clip[0], torch.as_tensor(np.asarray(indices[0], dtype=np.int64))
+
+
+class AntialiasedResize:
+    """uint8 frames [T, H, W, 3] -> list of uint8 [size, size, 3]: `torch.nn.functional.interpolate` with antialiasing
+    (`mode` bicubic or bilinear), rounded and clipped back to uint8 as a video file stores its frames. A drop-in for
+    `video_transforms.Resize` before `ClipToTensor` (which gets a list of frames from either)."""
+
+    def __init__(self, size, mode):
+        if mode not in ("bicubic", "bilinear"):
+            raise ValueError(f"Unknown antialiased resize mode {mode!r}.")
+        self.size, self.mode = int(size), mode
+
+    def __call__(self, clip):
+        x = torch.as_tensor(np.ascontiguousarray(np.asarray(clip))).permute(0, 3, 1, 2).float()
+        x = torch.nn.functional.interpolate(x, size=(self.size, self.size), mode=self.mode, align_corners=False,
+                                            antialias=True)
+        return list(x.round().clamp(0, 255).to(torch.uint8).permute(0, 2, 3, 1).numpy())
+
+
+def full_squash_transform(resolution, normalization, resize="bilinear"):
+    """The probe's eval transform without its centre crop: each frame resized to resolution x resolution (`resize`:
+    `bilinear` = the probe's own resize, cv2 INTER_LINEAR on decoded frames, no antialiasing; `bicubic_aa` /
+    `bilinear_aa` = `AntialiasedResize`), then to a [C, T, H, W] tensor in [0, 1] and normalised."""
+    import src.datasets.utils.video.transforms as video_transforms
+    import src.datasets.utils.video.volume_transforms as volume_transforms
+    if resize == "bilinear":
+        resizer = video_transforms.Resize((resolution, resolution), interpolation="bilinear")
+    elif resize in ("bicubic_aa", "bilinear_aa"):
+        resizer = AntialiasedResize(resolution, resize.removesuffix("_aa"))
+    else:
+        raise ValueError(f"Unknown data.resize {resize!r} (one of {RESIZES}).")
+    return video_transforms.Compose([
+        resizer,
+        volume_transforms.ClipToTensor(),
+        video_transforms.Normalize(mean=normalization[0], std=normalization[1]),
+    ])
 
 
 def _collate(items):
@@ -199,7 +296,7 @@ def write_chunk(folder, clip_ids, loader, encoder, device, cache, record):
         tokens = encode_batch(encoder, clips, indices, device, bool(cache.get("use_bfloat16", True)))
         for i, clip_tokens in zip(positions, tokens):
             writer.add(clip_ids[i], clip_tokens)
-    pd.DataFrame({"clip_id": failed}).to_csv(os.path.join(folder, "failed.csv"), index=False)
+    write_file(folder, "failed.csv", pd.DataFrame({"clip_id": failed}).to_csv(index=False).encode("utf-8"))
     writer.close()
     return len(writer.rows), len(failed)
 
@@ -256,15 +353,15 @@ def merge(config, args):
     writer = TokenCacheWriter(args.out, cache["token_grid"], cache["embed_dim"], cache.get("dtype", "float16"),
                               provenance={**record, "unreadable": len(failed)})
     for part, folder in zip(parts, folders):
+        chunk = os.path.relpath(folder, args.out)
         for row in part.index.to_dict("records"):
-            target = os.path.join(args.out, row["file"])
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            os.replace(os.path.join(folder, row["file"]), target)
+            move_file(args.out, os.path.join(chunk, row["file"]), row["file"])
             writer.rows.append(row)
             writer.seen.add(row["clip_id"])
     meta = writer.close()
-    failed.to_csv(os.path.join(args.out, "failed.csv"), index=False)
-    clips[clips.clip_id.isin(set(index.clip_id))].to_csv(os.path.join(args.out, "clips.csv"), index=False)
+    write_file(args.out, "failed.csv", failed.to_csv(index=False).encode("utf-8"))
+    kept = clips[clips.clip_id.isin(set(index.clip_id))]
+    write_file(args.out, "clips.csv", kept.to_csv(index=False).encode("utf-8"))
     shutil.rmtree(os.path.join(args.out, "chunks"))
     print(json.dumps({"clips_in_table": len(clips), "excluded": n_excluded, "cached": meta["n_clips"],
                       "unreadable": len(failed), "index_sha256": meta["index_sha256"]}))

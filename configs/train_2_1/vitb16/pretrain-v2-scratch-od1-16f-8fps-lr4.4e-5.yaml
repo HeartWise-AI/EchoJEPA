@@ -2,7 +2,7 @@
 #
 # Encoder retrain v2, PRETRAINING, CONTROL ARM: the archive production recipe (random initialization,
 # n_output_distillation 1, LR 4.375e-5, warmup ~15% of the steps) on the
-# v2 data and preprocessing (retrain manifest with the exclusion list, temporal_padding loop, square resize).
+# v2 data and preprocessing (retrain manifest with the exclusion list, temporal_padding cycle, square resize).
 # Identical to pretrain-v2-scratch-od4-16f-8fps-lr4.4e-5.yaml except n_output_distillation (1, the final
 # encoder block only) and the warmup (6,000 steps = 15%, about the production share).
 # Contrasts: a production checkpoint at a similar number of updates (no cooldown) vs this arm's e100 (no
@@ -51,7 +51,7 @@ data:
   pin_mem: true
   # Short videos are played in a loop (real frames repeated at the same step), not padded with
   # black frames. The production branch also had loader_timeout: 900, which main does not read yet.
-  temporal_padding: loop
+  temporal_padding: cycle
 
 data_aug:
   auto_augment: false
@@ -65,7 +65,7 @@ data_aug:
   - 1.0
   reprob: 0.0
   square: resize            # frames resized to a square, then cropped (published EchoJEPA preprocessing).
-  # Probes and token caches of this encoder must use the same square: resize and temporal_padding: loop.
+  # Probes and token caches of this encoder must use the same square: resize and temporal_padding: cycle.
 
 loss:
   loss_exp: 1.0
