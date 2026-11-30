@@ -1775,7 +1775,7 @@ def load_checkpoint(device, r_path, classifiers, opt, scaler, val_only=False):
 
 def load_pretrained(encoder, pretrained, checkpoint_key="target_encoder"):
     logger.info(f"Loading pretrained model from {pretrained}")
-    checkpoint = robust_checkpoint_loader(pretrained, map_location="cpu")
+    checkpoint = robust_checkpoint_loader(pretrained, map_location="cpu", weights_only=True)
     try:
         pretrained_dict = checkpoint[checkpoint_key]
     except Exception:

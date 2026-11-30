@@ -108,7 +108,7 @@ def load_checkpoint(
     """Resume a training checkpoint. With `clip_sampling` (this run's `frame_sampling.sampling_record`), refuse
     a checkpoint trained with other clip-sampling settings (`frame_sampling.check_resume`)."""
     logger.info(f"Loading checkpoint from {r_path}")
-    checkpoint = robust_checkpoint_loader(r_path, map_location=torch.device("cpu"))
+    checkpoint = robust_checkpoint_loader(r_path, map_location=torch.device("cpu"), weights_only=True)
     if clip_sampling is not None:
         frame_sampling.check_resume(checkpoint, clip_sampling, r_path)
 

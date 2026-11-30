@@ -349,7 +349,7 @@ def main(args, resume_preempt=False):
     if force_load_pretrain:
         if anneal_ckpt_path and os.path.exists(anneal_ckpt_path):
             logger.info(f"FORCE-LOADING pretrained model from {anneal_ckpt_path}")
-            checkpoint = robust_checkpoint_loader(anneal_ckpt_path, map_location=torch.device("cpu"))
+            checkpoint = robust_checkpoint_loader(anneal_ckpt_path, map_location=torch.device("cpu"), weights_only=True)
             epoch_from_ckpt = checkpoint.get("epoch", 0)
 
             if "encoder" in checkpoint:
