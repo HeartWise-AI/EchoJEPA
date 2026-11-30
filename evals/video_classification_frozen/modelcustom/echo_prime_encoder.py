@@ -8,6 +8,8 @@ import torch
 import torch.nn as nn
 import torchvision
 
+from src.utils.checkpoint_loader import robust_checkpoint_loader
+
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
@@ -191,7 +193,7 @@ def init_module(
     logger.info(f"Loading EchoPrime encoder weights: {encoder_ckpt}")
 
     # Build MViT exactly like upstream EchoPrime
-    echo_sd = torch.load(encoder_ckpt, map_location="cpu")
+    echo_sd = robust_checkpoint_loader(encoder_ckpt, map_location="cpu")
     echo_encoder = torchvision.models.video.mvit_v2_s()
     # EchoPrime modifies the head to output 512
     echo_encoder.head[-1] = nn.Linear(echo_encoder.head[-1].in_features, 512)
