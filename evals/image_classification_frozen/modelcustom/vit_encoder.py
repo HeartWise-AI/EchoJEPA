@@ -44,7 +44,7 @@ def init_module(
     **kwargs,
 ):
     logger.info(f"Loading pretrained model from {checkpoint=}")
-    checkpoint = torch.load(checkpoint, map_location="cpu")
+    checkpoint = torch.load(checkpoint, map_location="cpu", weights_only=True)
 
     img_as_video_nframes = wrapper_kwargs.get("img_as_video_nframes")
     # --

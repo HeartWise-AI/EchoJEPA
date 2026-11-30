@@ -45,7 +45,7 @@ def init_module(
     **kwargs,
 ):
     logger.info(f"Loading pretrained model from {checkpoint}")
-    checkpoint = torch.load(checkpoint, map_location="cpu")
+    checkpoint = torch.load(checkpoint, map_location="cpu", weights_only=True)
 
     # ----------------------------------------------------------------------- #
     # Initialize Encoder
