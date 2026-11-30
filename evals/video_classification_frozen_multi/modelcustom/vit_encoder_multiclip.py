@@ -13,6 +13,7 @@ import torch.nn as nn
 import src.models.vision_transformer as vit
 from src.masks.utils import apply_masks
 from src.models.utils.pos_embs import get_1d_sincos_pos_embed
+from src.utils.checkpoint_loader import robust_checkpoint_loader
 
 logging.basicConfig()
 logger = logging.getLogger()
@@ -28,7 +29,7 @@ def init_module(
     device=None, # Accepted for compatibility, but handled by to(device) usually
 ):
     logger.info(f"Loading pretrained model from {checkpoint}")
-    checkpoint = torch.load(checkpoint, map_location="cpu")
+    checkpoint = robust_checkpoint_loader(checkpoint, map_location="cpu")
 
     enc_kwargs = model_kwargs["encoder"]
     enc_ckp_key = enc_kwargs.get("checkpoint_key")

@@ -41,7 +41,6 @@ from evals.video_classification_frozen import metrics as probe_metrics
 from evals.video_classification_frozen import provenance
 from src.models.attentive_pooler import AttentiveRegressor
 from src.models.linear_pooler import LinearRegressor, MLPRegressor
-from src.utils.checkpoint_loader import robust_checkpoint_loader
 from src.utils.distributed import close_distributed, init_distributed
 
 logger = logging.getLogger()
@@ -241,7 +240,7 @@ def score_validation(args_eval, out_dir=None, overwrite=False, tolerance=DEFAULT
     if not os.path.exists(best_path):
         raise RuntimeError(f"{p.folder} holds no `best.pt`: train the probe first.")
     try:
-        probe.check_finished(p.folder, p.num_epochs)
+        checkpoint = probe.check_finished(p.folder, p.num_epochs)
     except RuntimeError as e:
         raise RuntimeError(f"Validation scoring needs a finished probe. {e}") from e
     out_dir = p.folder if out_dir is None else out_dir
@@ -255,7 +254,6 @@ def score_validation(args_eval, out_dir=None, overwrite=False, tolerance=DEFAULT
     fingerprint = probe.shared_fingerprint(
         rank, world_size, device, p.checkpoint, p.manifests,
         {"target_mean": p.target_mean, "target_std": p.target_std}, p.settings(world_size))
-    checkpoint = robust_checkpoint_loader(best_path, map_location=torch.device("cpu"))
     # Every rank checks the same two fingerprints, so all ranks stop together.
     provenance.check_fingerprint(checkpoint.get("fingerprint"), fingerprint, best_path, ignore=NOT_CHECKED)
     head = select_head(checkpoint)
