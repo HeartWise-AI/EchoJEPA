@@ -7,7 +7,9 @@ callable therefore runs during the load, before the encoder checks the state dic
 fail while that happens and pass once every loader below refuses such a file without running it.
 """
 
+import multiprocessing
 import os
+import sys
 import shutil
 import tempfile
 import unittest
@@ -31,6 +33,28 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 # Architecture name that is not a constructor. Loaders that unpickle before building the
 # network then stop; the load itself is what these tests observe.
 MISSING_MODEL = "missing_model"
+
+
+# Importing the action-anticipation probe, and the probe and training entry points these tests drive, set the
+# multiprocessing start method to "spawn" and MASTER_ADDR/MASTER_PORT; the VideoMAE adapter puts a folder with its own
+# `src` package on sys.path. Undo all of it so later modules' DataLoader workers and launchers run as before.
+multiprocessing.set_start_method(None, force=True)
+_SAVED = {}
+
+
+def setUpModule():
+    _SAVED["env"] = {k: os.environ.get(k) for k in ("MASTER_ADDR", "MASTER_PORT")}
+    _SAVED["path"] = list(sys.path)
+
+
+def tearDownModule():
+    multiprocessing.set_start_method(None, force=True)
+    for key, value in _SAVED["env"].items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+    sys.path[:] = _SAVED["path"]
 
 
 def plant(path):
