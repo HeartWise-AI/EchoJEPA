@@ -15,6 +15,14 @@ This repository contains the official inference code for the following paper:
     * `wget https://github.com/echonet/EchoPrime/releases/download/v1.0.0/model_data.zip`
     * `wget https://github.com/echonet/EchoPrime/releases/download/v1.0.0/candidate_embeddings_p1.pt`
     * `wget https://github.com/echonet/EchoPrime/releases/download/v1.0.0/candidate_embeddings_p2.pt`
+    * Check the downloads against the v1.0.0 checksums before unpacking them, and stop if any line does not say `OK`:
+```
+sha256sum -c <<'EOF'
+b29362b6b40e8695b138d191f874ad92417b6da9fcdb2f0764ed1440be5272b3  model_data.zip
+72040020deb8503bffe434d0cb9ce013d36b9265789072c1f61877dd97cbaae7  candidate_embeddings_p1.pt
+9a4ef1b9e1d0b64c8a922b504ecf0afb335658b1265aa28d5c9c52944e1ce282  candidate_embeddings_p2.pt
+EOF
+```
     * `unzip model_data.zip`
     *  `mv candidate_embeddings_p1.pt model_data/candidates_data/`
     *  `mv candidate_embeddings_p2.pt model_data/candidates_data/`
