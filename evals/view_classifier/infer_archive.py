@@ -39,6 +39,8 @@ a clip.
 
 import argparse
 import glob
+import hashlib
+import io
 import json
 import os
 import subprocess
@@ -53,6 +55,7 @@ from evals.view_classifier import classes as vc
 from evals.view_classifier import mvit
 from evals.view_classifier.io import check_colour_fix, run_dir
 from evals.view_classifier.labels import file_sha256
+from src.utils.checkpoint_loader import load_weights
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 EXCLUDE_COLUMNS = ("video_path", "avi_path", "clip_id")
@@ -146,7 +149,9 @@ def plan(args):
     weights = model_path(cfg, args.pseudo)
     if not os.path.exists(weights):
         raise FileNotFoundError(f"No final model at {weights}: train fold `final` of this run first.")
-    saved = torch.load(weights, map_location="cpu", weights_only=True)
+    with open(weights, "rb") as f:
+        data = f.read()
+    saved = load_weights(io.BytesIO(data))
     if list(saved["classes"]) != list(classes):
         raise ValueError("The final model's classes differ from the config's.")
     clips, n_excluded, n_rows = read_manifest(args.manifest, args.column, args.exclude, args.limit)
@@ -160,7 +165,7 @@ def plan(args):
     record = {
         "config": os.path.abspath(args.config), "config_sha256": file_sha256(args.config),
         "snapshot": os.path.basename(os.path.normpath(cfg["paths"]["runs"])), "arm": mvit.ARM, "pseudo": args.pseudo,
-        "model": os.path.abspath(weights), "model_sha256": file_sha256(weights), "hp": saved.get("hp"),
+        "model": os.path.abspath(weights), "model_sha256": hashlib.sha256(data).hexdigest(), "hp": saved.get("hp"),
         "classes": list(classes), "channel_order": b.get("channel_order", "rgb"),
         "data": {"preprocessing": preprocessing, "frame_read": frame_read, **(b.get("data") or {})},
         "legacy_ybr_fix": check_colour_fix(cfg), "legacy_ybr_fix_in_config": cfg.get("legacy_ybr_fix"),
@@ -199,14 +204,16 @@ def load_model(record, device):
         cfg = yaml.safe_load(f)
     if file_sha256(record["config"]) != record["config_sha256"]:
         raise ValueError("The config changed since the plan was written.")
-    if file_sha256(record["model"]) != record["model_sha256"]:
+    with open(record["model"], "rb") as f:
+        data = f.read()
+    if hashlib.sha256(data).hexdigest() != record["model_sha256"]:
         raise ValueError("The final model changed since the plan was written.")
     if check_colour_fix(cfg) != record["legacy_ybr_fix"]:
         raise SystemExit("The colour fix (ECHOJEPA_LEGACY_YBR_FIX) differs from the plan's.")
     classes, parent = vc.from_config(cfg)
     b = cfg[mvit.ARM]
     arm = mvit.make_arm(None, None, b, cfg["paths"]["view_classifier"], classes, parent)
-    saved = torch.load(record["model"], map_location="cpu", weights_only=True)
+    saved = load_weights(io.BytesIO(data))
     model = arm.build(saved["hp"])
     model.load_state_dict(saved["state_dict"])
     model = model.to(device).eval()
