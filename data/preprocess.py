@@ -3,6 +3,8 @@ import cv2
 import boto3
 import pandas as pd
 import argparse
+import shutil
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse
@@ -10,44 +12,72 @@ from urllib.parse import urlparse
 # Settings
 TARGET_SIZE = (224, 224)
 NUM_THREADS = 16
+SPLITS = ('train', 'val', 'test')
+VIEW_DIR = 'a4c'
 
 def get_s3_bucket_key(s3_uri):
     parsed = urlparse(s3_uri)
     return parsed.netloc, parsed.path.lstrip('/')
 
-def process_video(s3_uri, split_name, output_base_dir):
+def open_child_dir(parent_fd, name):
+    # Resolved relative to parent_fd and never through a symlink, so the result stays under it.
     try:
+        os.mkdir(name, dir_fd=parent_fd)
+    except FileExistsError:
+        pass
+    return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+
+def process_video(s3_uri, split_name, output_fd):
+    try:
+        if split_name not in SPLITS:
+            raise ValueError(f"split must be one of {SPLITS}, got {split_name!r}")
+
         bucket, key = get_s3_bucket_key(s3_uri)
         filename = key.split('/')[-1]
+        if filename in ('', '.', '..'):
+            raise ValueError(f"no file name in {s3_uri!r}")
 
-        save_dir = os.path.join(output_base_dir, split_name, 'a4c')
-        os.makedirs(save_dir, exist_ok=True)
+        split_fd = open_child_dir(output_fd, split_name)
+        try:
+            save_fd = open_child_dir(split_fd, VIEW_DIR)
+        finally:
+            os.close(split_fd)
 
-        local_input = f"/tmp/{filename}"
-        local_output = os.path.join(save_dir, filename)
+        try:
+            try:
+                os.stat(filename, dir_fd=save_fd, follow_symlinks=False)
+                return 1 # Skipped count
+            except FileNotFoundError:
+                pass
 
-        if os.path.exists(local_output):
-            return 1 # Skipped count
+            with tempfile.TemporaryDirectory() as work_dir:
+                local_input = os.path.join(work_dir, 'input')
+                local_output = os.path.join(work_dir, 'output' + os.path.splitext(filename)[1])
 
-        s3 = boto3.client('s3')
-        s3.download_file(bucket, key, local_input)
+                s3 = boto3.client('s3')
+                s3.download_file(bucket, key, local_input)
 
-        cap = cv2.VideoCapture(local_input)
-        fourcc = cv2.VideoWriter_fourcc(*'mp4v') 
-        out = cv2.VideoWriter(local_output, fourcc, 30.0, TARGET_SIZE)
+                cap = cv2.VideoCapture(local_input)
+                fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+                out = cv2.VideoWriter(local_output, fourcc, 30.0, TARGET_SIZE)
 
-        while True:
-            ret, frame = cap.read()
-            if not ret:
-                break
-            frame_resized = cv2.resize(frame, TARGET_SIZE)
-            out.write(frame_resized)
+                while True:
+                    ret, frame = cap.read()
+                    if not ret:
+                        break
+                    frame_resized = cv2.resize(frame, TARGET_SIZE)
+                    out.write(frame_resized)
 
-        cap.release()
-        out.release()
+                cap.release()
+                out.release()
 
-        if os.path.exists(local_input):
-            os.remove(local_input)
+                with open(local_output, 'rb') as src:
+                    dst_fd = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                     0o666, dir_fd=save_fd)
+                    with os.fdopen(dst_fd, 'wb') as dst:
+                        shutil.copyfileobj(src, dst)
+        finally:
+            os.close(save_fd)
 
         return 1 # Success count
 
@@ -71,6 +101,9 @@ if __name__ == "__main__":
     chunk_file = os.path.join(args.input_dir, input_files[0])
     df = pd.read_csv(chunk_file, header=None, names=['s3_uri', 'split'])
 
+    os.makedirs(args.output_dir, exist_ok=True)
+    output_fd = os.open(args.output_dir, os.O_RDONLY | os.O_DIRECTORY)
+
     total_videos = len(df)
     print(f"Starting processing on {total_videos} videos with {NUM_THREADS} threads...")
 
@@ -82,7 +115,7 @@ if __name__ == "__main__":
     with ThreadPoolExecutor(max_workers=NUM_THREADS) as executor:
         # Submit all jobs
         futures = [
-            executor.submit(process_video, row.s3_uri, row.split, args.output_dir) 
+            executor.submit(process_video, row.s3_uri, row.split, output_fd)
             for row in df.itertuples()
         ]
 
