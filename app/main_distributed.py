@@ -8,7 +8,8 @@ import copy
 import datetime
 import os
 import pprint
-import shutil
+import subprocess
+import tarfile
 from pathlib import Path
 
 import submitit
@@ -91,23 +92,34 @@ class Trainer:
         )
 
 
+def _git_output(*args):
+    return subprocess.check_output(["git", *args], text=True).strip()
+
+
 def copy_code_folder(code_folder, ignore_patterns, ignore_paths):
-    path_to_node_folder = {}
+    if os.path.exists(code_folder):
+        return
 
-    for path in ignore_paths:
-        split_path = path.split("/")
-        base_path = "/".join(split_path[:-1])
-        node_folder = split_path[-1]
-        path_to_node_folder[base_path] = node_folder
+    # Only git-tracked content is published, read from the object database
+    # (uncommitted edits included via `git stash create`), so gitignored env
+    # files, local tables and symlink targets never reach the checkpoint folder.
+    snapshot = _git_output("stash", "create") or "HEAD"
+    ignore_paths = [os.path.normpath(path) for path in ignore_paths]
 
-    def ignore_func(path, names):
-        ignore_list = ignore_patterns
-        if path in path_to_node_folder.keys():
-            ignore_list.append(path_to_node_folder[path])
-        return ignore_list
+    def is_ignored(name):
+        if any(part in ignore_patterns for part in name.split("/")):
+            return True
+        return any(name == path or name.startswith(path + "/") for path in ignore_paths)
 
-    if not os.path.exists(code_folder):
-        shutil.copytree(".", code_folder, ignore=ignore_func)
+    os.makedirs(code_folder)
+    archive = subprocess.Popen(["git", "archive", "--format=tar", snapshot], stdout=subprocess.PIPE)
+    with tarfile.open(fileobj=archive.stdout, mode="r|") as tar:
+        for member in tar:
+            if (member.isfile() or member.isdir()) and not is_ignored(member.name):
+                tar.extract(member, code_folder, filter="data")
+    archive.stdout.close()
+    if archive.wait() != 0:
+        raise subprocess.CalledProcessError(archive.returncode, archive.args)
 
 
 def update_folder_with_timestamp(args_list):
