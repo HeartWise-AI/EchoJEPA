@@ -38,6 +38,8 @@ Clips are decoded once per process into memory (uint8, about 2.4 MB a clip) and 
 """
 
 import argparse
+import hashlib
+import io
 import json
 import os
 import time
@@ -52,7 +54,8 @@ import yaml
 from evals.view_classifier import classes as vc
 from evals.view_classifier import train as vt
 from evals.view_classifier.io import check_colour_fix, read_run_inputs, run_dir
-from evals.view_classifier.labels import file_sha256
+from evals.view_classifier.labels import file_sha256  # noqa: F401  (callers hash the weights with it from here)
+from src.utils.checkpoint_loader import load_weights
 
 ARM = "arm_b"
 README_MEAN = (24.28, 22.15, 22.40)
@@ -70,9 +73,11 @@ def build_mvit(num_classes):
 
 def load_original(path, expected_sha256=None, num_classes=len(vc.OLD_CLASSES)):
     """The unchanged classifier, loaded strictly on CPU."""
-    if expected_sha256 and file_sha256(path) != expected_sha256:
+    with open(path, "rb") as f:
+        data = f.read()
+    if expected_sha256 and hashlib.sha256(data).hexdigest() != expected_sha256:
         raise ValueError("The view classifier weights differ from the expected sha256.")
-    state = torch.load(path, map_location="cpu", weights_only=True)
+    state = load_weights(io.BytesIO(data))
     state = {k.removeprefix("module."): v for k, v in state.items()}
     model = build_mvit(num_classes)
     model.load_state_dict(state, strict=True)

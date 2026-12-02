@@ -124,6 +124,7 @@ from src.models.radar.zero_shot import (
     regression_softmax,
 )
 from src.models.radar.zero_shot import pool as zero_shot_pool
+from src.utils.checkpoint_loader import load_weights
 from src.utils.wandb_logging import PRIVATE_WANDB_SETTINGS, finish_wandb, init_wandb, log_scalars
 
 DEFAULT_PROMPTS = os.path.join(REPO, "configs", "radar", "prompts_v0.yaml")
@@ -147,7 +148,7 @@ def check_outside_repo(path, flag):
 def load_model(config, checkpoint, routing, device):
     """(model in eval mode, tokenizer, checkpoint state), after checking that `config` builds the checkpoint's
     model."""
-    state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    state = load_weights(checkpoint)
     trained = state["fingerprint"]
 
     def acquisition(c):
