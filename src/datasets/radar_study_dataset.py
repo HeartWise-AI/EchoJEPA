@@ -49,6 +49,11 @@ same views and the same caption. A structure that no clip of the bag feeds (neve
 unprefixed. `view_prefixes(index)` gives the prefixes of an item without reading its tokens (zero-shot prompts are
 prefixed with them) and `prefixed_texts()` every text an item can hold (a frozen caption encoder encodes them before
 training). Without it, items are unchanged.
+
+Structure masks (optional, `masks`: a `src.datasets.radar_masks.StructureMaskSource`): each item also holds
+`clip_mask` [C, L, S] (per-token coverage of each trained structure's mask) and `clip_mask_valid` [C, S] (the clip has
+a QC-passing mask of the structure), zero and False for padded slots and clips without masks. Captions and bags are
+unchanged: masks are an extra training signal beside the caption, never part of it.
 """
 
 import hashlib
@@ -73,7 +78,7 @@ class RadarStudyDataset(torch.utils.data.Dataset):
 
     def __init__(self, clips, captions, routing, cache, num_clips=12, selection="view_balanced", training=True,
                  seed=0, eval_seed=0, eval_bag_index=0, acquisition_classes=("bmode", "color_flow"),
-                 normal_fraction=1.0, stills=None, view_prefix=None, color_flow_captions=False):
+                 normal_fraction=1.0, stills=None, view_prefix=None, color_flow_captions=False, masks=None):
         if not 0.0 < normal_fraction <= 1.0:
             raise ValueError(f"normal_fraction must be in (0, 1], got {normal_fraction}.")
         self.normal_fraction = float(normal_fraction)
@@ -100,6 +105,9 @@ class RadarStudyDataset(torch.utils.data.Dataset):
         if clips.clip_id.astype(str).duplicated().any():
             raise ValueError("A clip appears twice in the clip table.")
         self.stills = stills
+        self.masks = masks
+        if masks is not None and masks.L != cache.shape[0]:
+            raise ValueError(f"The mask cache has {masks.L} tokens per clip, the token cache {cache.shape[0]}.")
         if view_prefix is not None and stills is not None:
             raise ValueError("view_prefix names the views of a bag's clips; it is defined for clip-only runs.")
         self.view_prefix = view_prefix
@@ -248,8 +256,13 @@ class RadarStudyDataset(torch.utils.data.Dataset):
         clip_valid = torch.zeros(C, dtype=torch.bool)
         view_ids = torch.full((C,), -1, dtype=torch.long)
         acquisition_ids = torch.full((C,), -1, dtype=torch.long)
+        mask_items = {}
+        if self.masks is not None:
+            mask_items = {"clip_mask": torch.zeros(C, L, S), "clip_mask_valid": torch.zeros(C, S, dtype=torch.bool)}
         for slot, (clip_id, view, acquisition) in enumerate(chosen):
             tokens[slot] = self.cache.load(clip_id)
+            if mask_items:
+                mask_items["clip_mask"][slot], mask_items["clip_mask_valid"][slot] = self.masks.item(clip_id)
             clip_valid[slot] = True
             view_ids[slot] = self.routing.view_index(view)
             acquisition_ids[slot] = (self.acquisition_classes.index(acquisition)
@@ -287,7 +300,7 @@ class RadarStudyDataset(torch.utils.data.Dataset):
         return {"study_id": study_id, "clip_ids": [c for c, _, _ in chosen], "tokens": tokens,
                 "clip_valid": clip_valid, "view_ids": view_ids, "acquisition_ids": acquisition_ids,
                 "eligible": eligible, "captions": texts, "caption_ids": ids, "has_caption": has_caption,
-                "normal": normal, "abnormal": abnormal, **still}
+                "normal": normal, "abnormal": abnormal, **still, **mask_items}
 
 
 def collate(items, tokenizer):
@@ -295,7 +308,7 @@ def collate(items, tokenizer):
     batch = {key: torch.stack([item[key] for item in items])
              for key in ("tokens", "clip_valid", "view_ids", "acquisition_ids", "eligible", "caption_ids",
                          "has_caption", "normal", "abnormal")}
-    for key in STILL_ITEM_KEYS:
+    for key in STILL_ITEM_KEYS + ("clip_mask", "clip_mask_valid"):
         if key in items[0]:
             batch[key] = torch.stack([item[key] for item in items])
     batch["study_id"] = [item["study_id"] for item in items]
