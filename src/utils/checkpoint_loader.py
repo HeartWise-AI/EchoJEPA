@@ -33,8 +33,22 @@ def _refuse_during_weights_only_load(jit_load):
 
 if torch.__version__ < "2.6":
     # torch < 2.6 hands a TorchScript archive to `torch.jit.load` even with `weights_only=True`, and loading it
-    # runs the archive's code (GHSA-53q9-r3pm-6pq6). torch 2.6 refuses it; so does `robust_checkpoint_loader`.
+    # runs the archive's code (GHSA-53q9-r3pm-6pq6). torch 2.6 refuses it; so do `load_weights` and
+    # `robust_checkpoint_loader`.
     torch.jit.load = _refuse_during_weights_only_load(torch.jit.load)
+
+
+def load_weights(f, map_location: MAP_LOCATION = "cpu", **load_kwargs: Any) -> Any:
+    """
+    `torch.load(f, weights_only=True)`, with a TorchScript archive refused, not run, on every torch version.
+    Pass an open file or buffer to load the bytes that were checked (e.g. hashed) before, not the path again.
+    """
+    previous = getattr(_loading, "weights_only", False)
+    _loading.weights_only = True
+    try:
+        return torch.load(f, map_location=map_location, weights_only=True, **load_kwargs)
+    finally:
+        _loading.weights_only = previous
 
 
 def robust_checkpoint_loader(

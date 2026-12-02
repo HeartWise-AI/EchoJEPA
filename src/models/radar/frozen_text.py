@@ -46,6 +46,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from src.models.radar.text_encoder import HashTokenizer, TinyTextBackbone, _hf_config
+from src.utils.checkpoint_loader import load_weights
 
 FEATURE_VERSION = 1
 POOLINGS = ("mean", "last", "cls", "pooler")
@@ -365,7 +366,7 @@ class CaptionFeatureStore:
         if not self.path or not os.path.exists(self.path):
             return
         try:
-            saved = torch.load(self.path, map_location="cpu", weights_only=True)
+            saved = load_weights(self.path)
             ok = (saved.get("key") == self.key and saved.get("key_sha256") == self.key_sha256
                   and saved["features"].ndim == 2 and saved["features"].shape[1] == self.backbone.hidden_size
                   and saved["features"].shape[0] == len(saved["hashes"])

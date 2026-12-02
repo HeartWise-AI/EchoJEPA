@@ -66,6 +66,7 @@ from evals.video_classification_frozen.metrics import auroc, average_precision, 
 from src.datasets.radar_study_dataset import RadarStudyDataset, file_sha256, read_table
 from src.datasets.radar_token_cache import TokenCache
 from src.models.radar.routing import DEFAULT_ROUTING, load_routing
+from src.utils.checkpoint_loader import load_weights
 
 BAG_KEYS = ("tokens", "clip_valid", "view_ids", "acquisition_ids", "eligible")
 CAPTION_COLUMNS = ("study_id", "structure", "caption", "caption_id", "normality")
@@ -305,7 +306,7 @@ def load_runs(runs, train_clips, device):
             raise ValueError(f"Run {name} has other data settings than the first run: embed it separately.")
         if amp not in AMP_MODES:
             raise ValueError(f"amp must be one of {AMP_MODES}.")
-        state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        state = load_weights(checkpoint)
         fingerprint = state["fingerprint"]
         if fingerprint["clips_sha256"] != train_sha:
             raise ValueError(f"{checkpoint} trained on another clip table than {train_clips}: its training studies "

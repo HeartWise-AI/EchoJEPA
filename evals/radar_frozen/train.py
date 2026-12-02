@@ -154,6 +154,7 @@ from src.models.radar.schedule import step_schedule
 from src.models.radar.structure_pooler import StructurePooler
 from src.models.radar.text_encoder import MomentumTeacher, build_text_encoder, build_tokenizer
 from src.models.radar.view_prefix import longest_prefixes, prefixed, view_phrases
+from src.utils.checkpoint_loader import load_weights
 from src.utils.optimizer_coverage import check_optimizer_coverage
 from src.utils.wandb_logging import PRIVATE_WANDB_SETTINGS, finish_wandb, init_wandb, log_scalars
 
@@ -647,7 +648,7 @@ def train(config, out_dir, resume=True, stop_after_epoch=None, allow_code_change
     wandb_id, state = None, {}
     path = os.path.join(out_dir, CHECKPOINT)
     if resume and os.path.exists(path):
-        state = torch.load(path, map_location="cpu", weights_only=True)
+        state = load_weights(path)
         if state["fingerprint"]["sha256"] != record["sha256"]:
             raise ValueError(f"{path} was written by a different run (fingerprint differs); use a new out_dir.")
         if state["world_size"] != world_size or state["device_type"] != device.type:
