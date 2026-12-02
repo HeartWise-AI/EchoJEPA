@@ -681,6 +681,55 @@ def frame_pad(video: Tensor, total_frames: int, pad_frame_method: str) -> Tensor
     return None
 
 
+# Make frames square before the spatial crop (`square_frames`). "pad" is the default when the option is on.
+SQUARE_MODES = ("pad", "resize")
+
+
+def resolve_square_mode(mode):
+    """None (off) for None or False, "pad" for True, else `mode` itself if it is in `SQUARE_MODES`; anything else
+    raises, so that a typo in a config is not silently ignored."""
+    if mode is None or mode is False:
+        return None
+    if mode is True:
+        return "pad"
+    if isinstance(mode, str) and mode in SQUARE_MODES:
+        return mode
+    raise ValueError(f"square mode must be null, true or one of {SQUARE_MODES}, got {mode!r}.")
+
+
+def square_frames(frames, mode):
+    """Frames [T, H, W, C] (numpy array or tensor) made square, side `max(H, W)`, same type and dtype.
+
+    - "pad": the short side is padded symmetrically with zeros (black before normalization). Geometry is kept: one
+      pixel still covers the same distance in x and y, and nothing is cut.
+    - "resize": the short side is stretched to the long side (bilinear). Nothing is cut and there are no black
+      bands, but the anatomy is distorted by the frame's aspect ratio (x and y pixel scales differ by W / H).
+
+    The side is the long side in both modes, so a crop of a given area fraction has the same zoom in both and the
+    modes differ only in geometry. `mode` None (or False) returns `frames` unchanged (the same object)."""
+    mode = resolve_square_mode(mode)
+    if mode is None:
+        return frames
+    T, H, W, C = frames.shape
+    side = max(H, W)
+    if H == W:
+        return frames
+    is_numpy = isinstance(frames, np.ndarray)
+    if mode == "pad":
+        top, left = (side - H) // 2, (side - W) // 2
+        if is_numpy:
+            return np.pad(frames, ((0, 0), (top, side - H - top), (left, side - W - left), (0, 0)))
+        return torch.nn.functional.pad(frames, (0, 0, left, side - W - left, top, side - H - top))
+    x = torch.from_numpy(np.ascontiguousarray(frames)) if is_numpy else frames
+    y = torch.nn.functional.interpolate(x.permute(0, 3, 1, 2).float(), size=(side, side), mode="bilinear",
+                                        align_corners=False)
+    if not x.dtype.is_floating_point:
+        info = torch.iinfo(x.dtype)
+        y = y.round().clamp(info.min, info.max)
+    y = y.to(x.dtype).permute(0, 2, 3, 1).contiguous()
+    return y.numpy() if is_numpy else y
+
+
 # The following code are modified based on timm lib, we will replace the following
 # contents with dependency from PyTorchVideo.
 # https://github.com/facebookresearch/pytorchvideo

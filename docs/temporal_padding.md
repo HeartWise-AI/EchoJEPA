@@ -8,12 +8,13 @@ such a clip is filled:
 | --- | --- | --- | --- |
 | `black` (default, the baseline) | black frames | `-1` | tubelets made only of padding are excluded |
 | `loop` (ablation candidate) | the clip's own real frames again, from its start | true source index | every tubelet is a target |
+| `cycle` (encoder retrain v2) | the clip is read from the video played in a loop at the same step ([The cycle](#the-cycle)) | true source index | every tubelet is a target |
 
 The option exists on `VideoDataset`, `make_videodataset` and `init_data` (`temporal_padding=`), and
 as `data.temporal_padding` in the V-JEPA 2.1 trainer (`app/vjepa_2_1/train.py`). Values are checked
-strictly: anything other than the strings `black` and `loop` (a typo, other capitalisation, `null`)
-raises `ValueError`. A config without the key uses `black`. Only `VideoDataset` implements the
-choice; `init_data` refuses `loop` for every other dataset type. Code: `src/datasets/video_dataset.py`
+strictly: anything other than the strings `black`, `loop` and `cycle` (a typo, other capitalisation,
+`null`) raises `ValueError`. A config without the key uses `black`. Only `VideoDataset` implements the
+choice; `init_data` refuses `loop` and `cycle` for every other dataset type. Code: `src/datasets/video_dataset.py`
 (`loop_clip_indices`, `clip_index_stats`); tests: `tests/datasets/test_temporal_padding.py`.
 
 ## How the real frames are chosen (both policies)
@@ -94,6 +95,19 @@ Edge cases, precisely:
 Recycled positions carry their true source index in `clip_indices` (never `-1`) and the decoded
 pixels of that frame, and go through the same transform as the rest of the clip. Under `loop`,
 `clip_indices` contains no `-1`, so `token_validity` marks every token valid.
+
+## The cycle
+
+`temporal_padding: cycle` is a third policy, used by the encoder retrain v2 configs
+(`configs/train_2_1/vitb16/*-v2-*.yaml`, docs/encoder_retrain_v2.md). It differs from `loop` in how
+the clip is read, not only in how the padding positions are filled: a clip that `black` would pad is
+read from its video (or its segment, with `num_clips > 1`) played in a loop, at the same whole frame
+step throughout (`cyclic_clip_indices`), so the step across the wrap from the last frame back to the
+first equals every other step. Training (`random_clip_sampling`) starts at a random phase of the
+loop; evaluation at the first frame. Every position is a real frame with its true source index (no
+`-1`), so every tubelet is a loss target. A clip that `black` fills without padding is read
+identically under all three policies. `cycle` takes whole frame steps only: `VideoDataset` refuses
+it with `fractional_frame_step`. Tests: `tests/datasets/test_temporal_loop.py`.
 
 ## What changes for training
 

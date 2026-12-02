@@ -1,0 +1,21 @@
+# configs/data/pretrain_view_families.yaml
+# View label -> view family, read by `data/retrain_manifests.py build --families`.
+#
+# One training manifest is written per family, and each family gets `datasets_weights` proportional to
+# sqrt(clips in the family), so rare families (subcostal, suprasternal) are drawn more often than their share and
+# OTHER less, without the extremes of equal weights. A view label missing from this file stops the build: when the
+# retrained view classifier brings new classes, map them here first (bump `version`), then rerun only `build`.
+
+version: families_v1_20view
+weighting: sqrt            # sqrt | proportional | equal
+families:
+  plax: [PLAX, PLAX_ZOOM, PLAX_DEEP]
+  psax: [PSAX, PSAX_AV]
+  apical_4c: [A4C, A4C_ZOOM, A4C_LV]
+  apical_5c: [A5C, A5C_ZOOM]
+  apical_2c: [A2C, A2C_ZOOM, A2C_LV]
+  apical_3c: [A3C, A3C_ZOOM, A3C_LV]
+  rv_inflow: [RVINF]
+  subcostal: [SUBCOSTAL]
+  suprasternal: [SUPRASTERNAL]
+  other: [OTHER]

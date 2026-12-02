@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import logging
+import math
 import os
 import sys
 
@@ -15,6 +16,8 @@ import torch.nn.functional as F
 import yaml
 from app.vjepa_2_1.wrappers import MultiSeqWrapper, PredictorMultiSeqWrapper
 from src.datasets.utils import frame_sampling
+from src.datasets.utils.stills_check import run_record_entry as stills_run_record_entry
+from src.masks.utils import apply_masks
 from src.utils.checkpoint_loader import robust_checkpoint_loader
 from src.utils.schedulers import (
     CosineWDSchedule,
@@ -485,6 +488,307 @@ def feature_spread(features, valid=None):
         p = p[p > 0]
         effective_rank = torch.exp(-(p * p.log()).sum())
     return float(clip_cosine), float(effective_rank)
+
+
+def level_losses(z, h, masks, valid, embed_dim, loss_exp):
+    """Prediction loss of each distilled encoder level, for the logs only.
+
+    `z` and `h` hold the levels side by side along the last axis (`embed_dim` each, the
+    deepest last). The masks and padding weights are applied as in the training loss, so
+    the mean of the returned values equals that loss.
+
+    Args:
+        z: predictions, [clip length][mask] -> [B, K, L * embed_dim].
+        h: normalized targets, [clip length] -> [B, N, L * embed_dim].
+        masks: indices of the predicted tokens, [clip length][mask] -> [B, K].
+        valid: token-validity masks, [clip length] -> [B, N, 1].
+
+    Returns:
+        A list of L floats, shallowest level first.
+    """
+    with torch.no_grad():
+        totals, n = None, 0
+        for zi, hi, mi, vi in zip(z, h, masks, valid):
+            hm = apply_masks(hi, mi, concat=False)
+            vm = apply_masks(vi, mi, concat=False)
+            for zij, hij, vij in zip(zi, hm, vm):
+                terms = torch.stack([
+                    masked_l1_loss(zl.float(), hl.float(), loss_exp, valid=vij)
+                    for zl, hl in zip(zij.split(embed_dim, dim=-1), hij.split(embed_dim, dim=-1))
+                ])
+                totals = terms if totals is None else totals + terms
+                n += 1
+        return [float(t) for t in totals / max(n, 1)]
+
+
+def _std_over_rows(x):
+    """Mean over feature dimensions of the standard deviation over rows of x [R, D]."""
+    if x.size(0) < 2:
+        return float("nan")
+    return float(x.float().std(dim=0).mean())
+
+
+def teacher_student_diagnostics(z, h, masks, valid, embed_dim, loss_exp):
+    """Cheap per-step checks of the target (teacher) features and the predictions, for the logs only.
+
+    Returns a dict of floats:
+      - `clip_cosine_last`, `effective_rank_last`: `feature_spread` of the deepest level alone,
+        so runs with 1 and 4 distilled levels can be compared on the same features.
+      - `target_token_std`: spread of the deepest target level across the real tokens of a
+        clip, averaged over clips. It falls towards 0 when every token of a clip gets the same
+        features (a collapse that `clip_cosine` cannot see, since clips may still differ).
+      - `pred_target_std_ratio`: spread of the predictions over the predicted tokens divided
+        by the spread of their targets. Well below 1 means the predictor outputs the mean.
+      - `loss_pred_level{i}`: prediction loss of each level (see `level_losses`), when there is
+        more than one level.
+    """
+    with torch.no_grad():
+        n_levels = h[0].size(-1) // embed_dim
+        last = [hi[..., -embed_dim:] for hi in h]
+        clip_cosine_last, effective_rank_last = feature_spread(last, valid)
+
+        token_stds = []
+        for hi, vi in zip(last, valid):
+            for b in range(hi.size(0)):
+                real = vi[b, :, 0] > 0
+                if int(real.sum()) > 1:
+                    token_stds.append(_std_over_rows(hi[b][real]))
+        target_token_std = sum(token_stds) / len(token_stds) if token_stds else float("nan")
+
+        preds, targets = [], []
+        for zi, hi, mi, vi in zip(z, h, masks, valid):
+            hm = apply_masks(hi, mi, concat=False)
+            vm = apply_masks(vi, mi, concat=False)
+            for zij, hij, vij in zip(zi, hm, vm):
+                real = vij[..., 0] > 0
+                preds.append(zij[..., -embed_dim:][real])
+                targets.append(hij[..., -embed_dim:][real])
+        pred_std, target_std = _std_over_rows(torch.cat(preds)), _std_over_rows(torch.cat(targets))
+        ratio = pred_std / target_std if target_std > 0 else float("nan")
+
+        out = {
+            "clip_cosine_last": clip_cosine_last,
+            "effective_rank_last": effective_rank_last,
+            "target_token_std": target_token_std,
+            "pred_target_std_ratio": ratio,
+        }
+        if n_levels > 1:
+            for i, value in enumerate(level_losses(z, h, masks, valid, embed_dim, loss_exp)):
+                out[f"loss_pred_level{i}"] = value
+        return out
+
+
+def relative_param_distance(student_params, teacher_params):
+    """||student - teacher|| / ||teacher|| over all parameters: how far the EMA target encoder
+    lags behind the trained encoder. Near 0 for a fresh copy; a sudden rise means the
+    student moves faster than the EMA can follow."""
+    with torch.no_grad():
+        diff, ref = 0.0, 0.0
+        for q, k in zip(student_params, teacher_params):
+            diff = diff + (q.detach().float() - k.detach().float()).pow(2).sum()
+            ref = ref + k.detach().float().pow(2).sum()
+        ref = float(ref)
+        return float(diff) ** 0.5 / ref ** 0.5 if ref > 0 else float("nan")
+
+
+class CollapseGuard:
+    """Stops a run whose target features have collapsed, judged on the all-rank means of
+    `feature_spread` of the deepest target level that the trainer computes at each logging
+    step ("a check").
+
+    Defaults shipped in the retrain configs, set from the feature statistics of earlier archive
+    pretraining runs (global batch 256, 64 clips per GPU, 1 level): a random-init encoder starts
+    near collapse (clip cosine close to 1, effective rank near its random-init level) and leaves
+    that phase during warmup. Hence `start_step` 6000, `max_clip_cosine` 0.9,
+    `min_effective_rank` 16 (about the random-init level), `min_rank_frac_of_peak` 0.5 and
+    `patience` 50 checks (500 steps at one check per 10 steps). Replayed over those runs, these
+    limits never trip; without `start_step` they trip during the random-init phase.
+
+    A check is bad when, from `start_step` on, any set limit is crossed:
+      - `max_clip_cosine`: clips look alike (mean cosine between different clips above it);
+      - `min_effective_rank`: too few directions in use (effective rank below it);
+      - `min_rank_frac_of_peak`: effective rank fell below this fraction of the highest value
+        seen since `start_step` in this job (a restart starts a new peak).
+    The guard trips after `patience` consecutive bad checks; any good check resets the count.
+    Checks with a non-finite metric neither count nor reset (non-finite losses already stop
+    the run). After `warn_after` consecutive bad checks (default patience // 5, at least 1) it
+    raises a warning once per bad streak (`pop_warning`), which the trainer sends as a W&B alert.
+
+    Both metrics depend on the number of clips per GPU (effective rank is at most
+    clips - 1), so absolute limits must be set for the configured batch size.
+    """
+
+    KEYS = ("enabled", "start_step", "max_clip_cosine", "min_effective_rank", "min_rank_frac_of_peak", "patience",
+            "warn_after")
+
+    def __init__(self, start_step=0, max_clip_cosine=None, min_effective_rank=None,
+                 min_rank_frac_of_peak=None, patience=1, warn_after=None):
+        if max_clip_cosine is None and min_effective_rank is None and min_rank_frac_of_peak is None:
+            raise ValueError("collapse_guard needs at least one of max_clip_cosine, min_effective_rank "
+                             "and min_rank_frac_of_peak.")
+        if int(patience) < 1:
+            raise ValueError(f"collapse_guard.patience must be at least 1, got {patience!r}.")
+        if int(start_step) < 0:
+            raise ValueError(f"collapse_guard.start_step must be 0 or more, got {start_step!r}.")
+        if max_clip_cosine is not None and not -1.0 < float(max_clip_cosine) < 1.0:
+            raise ValueError(f"collapse_guard.max_clip_cosine must lie in (-1, 1), got {max_clip_cosine!r}.")
+        if min_effective_rank is not None and not float(min_effective_rank) > 0:
+            raise ValueError(f"collapse_guard.min_effective_rank must be positive, got {min_effective_rank!r}.")
+        if min_rank_frac_of_peak is not None and not 0.0 < float(min_rank_frac_of_peak) < 1.0:
+            raise ValueError(
+                f"collapse_guard.min_rank_frac_of_peak must lie in (0, 1), got {min_rank_frac_of_peak!r}.")
+        self.start_step = int(start_step)
+        self.max_clip_cosine = None if max_clip_cosine is None else float(max_clip_cosine)
+        self.min_effective_rank = None if min_effective_rank is None else float(min_effective_rank)
+        self.min_rank_frac_of_peak = None if min_rank_frac_of_peak is None else float(min_rank_frac_of_peak)
+        self.patience = int(patience)
+        self.warn_after = max(1, self.patience // 5) if warn_after is None else int(warn_after)
+        if not 1 <= self.warn_after <= self.patience:
+            raise ValueError(f"collapse_guard.warn_after must lie in [1, patience], got {warn_after!r}.")
+        self.pending_warning = None
+        self.bad_checks = 0
+        self.peak_rank = float("nan")
+        self.first_bad_step = None
+
+    @classmethod
+    def from_config(cls, cfg):
+        """The guard a `diagnostics.collapse_guard` section describes; None when absent or disabled."""
+        if not cfg:
+            return None
+        unknown = set(cfg) - set(cls.KEYS)
+        if unknown:
+            raise ValueError(f"Unknown collapse_guard keys {sorted(unknown)}; expected some of {list(cls.KEYS)}.")
+        if not cfg.get("enabled", False):
+            return None
+        return cls(**{k: v for k, v in cfg.items() if k != "enabled"})
+
+    def thresholds(self):
+        return {
+            "start_step": self.start_step,
+            "max_clip_cosine": self.max_clip_cosine,
+            "min_effective_rank": self.min_effective_rank,
+            "min_rank_frac_of_peak": self.min_rank_frac_of_peak,
+            "patience": self.patience,
+            "warn_after": self.warn_after,
+        }
+
+    def _violations(self, clip_cosine, effective_rank):
+        found = []
+        if self.max_clip_cosine is not None and clip_cosine > self.max_clip_cosine:
+            found.append(f"clip_cosine {clip_cosine:.4f} > {self.max_clip_cosine}")
+        if self.min_effective_rank is not None and effective_rank < self.min_effective_rank:
+            found.append(f"effective_rank {effective_rank:.2f} < {self.min_effective_rank}")
+        if self.min_rank_frac_of_peak is not None and math.isfinite(self.peak_rank):
+            floor = self.min_rank_frac_of_peak * self.peak_rank
+            if effective_rank < floor:
+                found.append(
+                    f"effective_rank {effective_rank:.2f} < {self.min_rank_frac_of_peak} x peak "
+                    f"{self.peak_rank:.2f} = {floor:.2f}")
+        return found
+
+    def pop_warning(self):
+        """The warning raised by the last checks, once; None when there is none."""
+        warning, self.pending_warning = self.pending_warning, None
+        return warning
+
+    def update(self, step, clip_cosine, effective_rank):
+        """Record one check. Returns the reason to stop, or None to continue."""
+        if step < self.start_step:
+            return None
+        if not (math.isfinite(clip_cosine) and math.isfinite(effective_rank)):
+            return None
+        violations = self._violations(clip_cosine, effective_rank)
+        # The peak is updated after the check, so a fall is measured against earlier checks only.
+        self.peak_rank = effective_rank if not math.isfinite(self.peak_rank) else max(self.peak_rank, effective_rank)
+        if not violations:
+            self.bad_checks, self.first_bad_step = 0, None
+            return None
+        self.bad_checks += 1
+        if self.first_bad_step is None:
+            self.first_bad_step = step
+        if self.bad_checks == self.warn_after and self.bad_checks < self.patience:
+            self.pending_warning = (
+                f"{self.bad_checks} consecutive bad checks from step {self.first_bad_step} to step {step} "
+                f"(the run stops at {self.patience}); last check: " + "; ".join(violations)
+            )
+        if self.bad_checks < self.patience:
+            return None
+        return (
+            f"representation collapse: {self.bad_checks} consecutive bad checks from step "
+            f"{self.first_bad_step} to step {step}; last check: " + "; ".join(violations)
+        )
+
+
+def git_state(repo_dir):
+    """(commit, dirty) of the checkout holding this code; ("unknown", None) without git."""
+    import subprocess
+
+    try:
+        commit = subprocess.run(["git", "-C", repo_dir, "rev-parse", "HEAD"], capture_output=True, text=True,
+                                timeout=30, check=True).stdout.strip()
+        status = subprocess.run(["git", "-C", repo_dir, "status", "--porcelain", "--untracked-files=no"],
+                                capture_output=True, text=True, timeout=60, check=True).stdout
+        return commit, bool(status.strip())
+    except Exception:
+        return "unknown", None
+
+
+def file_fingerprint(path):
+    """Size, modification time and SHA-256 of a local file; `exists: False` when it is not one."""
+    import hashlib
+
+    if not (isinstance(path, str) and os.path.isfile(path)):
+        return {"path": path, "exists": False}
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 22), b""):
+            digest.update(block)
+    stat = os.stat(path)
+    return {"path": path, "exists": True, "bytes": stat.st_size, "mtime": int(stat.st_mtime),
+            "sha256": digest.hexdigest()}
+
+
+def colour_fix_setting():
+    """The load-time legacy YBR colour fix as this process applies it (src/datasets/utils/color_order.py): the raw
+    `ECHOJEPA_LEGACY_YBR_FIX` (None when unset, i.e. on), whether the fix is on, and the exception list it reads."""
+    from src.datasets.utils import color_order
+
+    exceptions = os.environ.get("ECHOJEPA_YBR_EXCEPTIONS", color_order.DEFAULT_EXCEPTIONS)
+    return {"ECHOJEPA_LEGACY_YBR_FIX": os.environ.get("ECHOJEPA_LEGACY_YBR_FIX"),
+            "enabled": color_order._enabled(), "exceptions": file_fingerprint(exceptions)}
+
+
+def run_record(args, repo_dir):
+    """What a training job ran: code commit, config checksum, the training manifests (paths and checksums), the
+    colour-fix setting, the stills settings (`data.stills`: share, vendor allow-list, MANIFEST.json checksum) and,
+    when the feature monitor is on, its clip and label files (paths and checksums). Kept on
+    the training machine; never sent to W&B."""
+    import datetime
+    import hashlib
+    import json
+
+    commit, dirty = git_state(repo_dir)
+    data = args.get("data") or {}
+    meta = args.get("meta") or {}
+    opt = args.get("optimization") or {}
+    monitor = (args.get("diagnostics") or {}).get("monitor") or {}
+    monitor_files = None
+    if monitor and monitor.get("enabled", True):
+        monitor_files = {k: file_fingerprint(monitor[k]) if monitor.get(k) else None for k in ("clips", "labels")}
+    config_text = json.dumps(args, sort_keys=True, default=str)
+    return {
+        "time_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "git_commit": commit,
+        "git_dirty": dirty,
+        "config_sha256": hashlib.sha256(config_text.encode()).hexdigest(),
+        "manifests": [file_fingerprint(p) for p in data.get("datasets", [])],
+        "monitor": monitor_files,
+        # `data.stills`: share, vendor allow-list and the stills manifest's MANIFEST.json checksum (None without).
+        "stills": stills_run_record_entry(data.get("stills")),
+        "colour_fix": colour_fix_setting(),
+        "init_checkpoint": meta.get("init_checkpoint"),
+        "anneal_ckpt": opt.get("anneal_ckpt") if opt.get("is_anneal") else None,
+    }
 
 
 def clip_grads_with_norm_(parameters, max_norm, total_norm):

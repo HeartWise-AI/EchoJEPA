@@ -44,6 +44,7 @@ from torch.utils.data import default_collate
 
 from evals.video_classification_frozen import metrics as probe_metrics
 from evals.video_classification_frozen import provenance
+from evals import clip_preprocessing
 from evals.video_classification_frozen.eval import (
     DEFAULT_NORMALIZATION,
     CosineWDSchedule,
@@ -162,6 +163,10 @@ def main(args_eval, resume_preempt=False):
     normalization = args_data.get("normalization")
     min_videos = int(args_data.get("min_videos", 1))
     view_labels_map = args_data.get("view_labels_map")
+    # Clip preprocessing as the encoder was pretrained (`evals/clip_preprocessing.py`): `temporal_padding` (black,
+    # loop or cycle) and `square` (null, pad or resize) in `experiment.data`; absent keys keep black and no square. A scoring
+    # run (test, validation, rescore, external manifest) must give the values the probe was trained with.
+    preprocessing = clip_preprocessing.read(args_data)
 
     # -- PROBE (DeepCORO_CLIP's head keys)
     args_classifier = args_exp["classifier"]
@@ -324,9 +329,9 @@ def main(args_eval, resume_preempt=False):
             target_columns=list(specs), view_column=view_column, views=views, labels_map=labels_map,
             num_videos=num_videos, shuffle_videos=shuffle, training=training,
             frames_per_clip=frames_per_clip, frame_step=frame_step, duration=duration, fps=fps,
-            num_clips_per_video=num_clips_per_video,
-            transform=(WholeFrames(probe_options["source_resolution"]) if region
-                       else make_transforms(training=training, **transform_kwargs)),
+            num_clips_per_video=num_clips_per_video, temporal_padding=preprocessing["temporal_padding"],
+            transform=(WholeFrames(probe_options["source_resolution"], square=preprocessing["square"]) if region
+                       else make_transforms(training=training, square=preprocessing["square"], **transform_kwargs)),
             min_videos=min_videos, view_labels_map=view_labels_map, **options, **bag_options,
         )
 
@@ -417,6 +422,8 @@ def main(args_eval, resume_preempt=False):
                  "num_clips_per_video": num_clips_per_video, "frames_per_clip": frames_per_clip,
                  "frame_step": frame_step, "clip_duration": duration, "fps": fps, "resolution": resolution,
                  "normalization": normalization, "min_videos": min_videos, **data_options,
+                 # only when not the default, so the fingerprints of earlier probes stay as they were.
+                 **clip_preprocessing.non_default(preprocessing),
                  # only when set, so the fingerprints of configs without it stay as they were.
                  **({"augmentation": augmentation_options(args_data["augmentation"])}
                     if args_data.get("augmentation") is not None else {})},
@@ -645,12 +652,14 @@ class WholeFrames:
     gives the encoder, since it cuts its crops from these frames). Returns one view, as the
     probe transforms do."""
 
-    def __init__(self, size):
+    def __init__(self, size, square=None):
+        self.square = video_transforms.resolve_square_mode(square)
         self.transform = video_transforms.Compose([
             video_transforms.Resize((size, size), interpolation="bilinear"), volume_transforms.ClipToTensor()])
 
     def __call__(self, clip):
-        return [self.transform(clip)]
+        # `square` (off by default) squares the frame first, as the encoder's pretraining did.
+        return [self.transform(video_transforms.square_frames(clip, self.square))]
 
 
 def load_region_weights(probe, region):
@@ -704,6 +713,13 @@ def parse_selection(selection, specs):
         raise ValueError(f"Selection metric {metric!r} is not reported for the {task} head {head!r}; "
                          f"choose one of {sorted(TASK_METRICS[task])}.")
     return {"head": head, "metric": metric, "lower_is_better": metric in LOWER_IS_BETTER}
+
+
+def check_probe_preprocessing(saved_fingerprint, current, what):
+    """Refuse to score a probe with other clip preprocessing (`temporal_padding`, `square`) than its fingerprint
+    records in `settings.data`. A probe trained before these options used the defaults (black, no square)."""
+    data = ((saved_fingerprint or {}).get("settings") or {}).get("data")
+    clip_preprocessing.check_same(data, current, what, "`experiment.data.temporal_padding` and `square`")
 
 
 def check_disjoint(datasets):
@@ -1330,6 +1346,8 @@ def describe_run(args_eval, checkpoint, manifests, fingerprint, seed, parameter_
                            "selection": SELECTION[ds.selection], "eval_seed": ds.eval_seed}
                    for split, ds in datasets.items()},
         "study_probe": fingerprint["settings"]["classifier"],
+        # always explicit here, also on the defaults (the fingerprint holds only values that differ from them)
+        "preprocessing": clip_preprocessing.read(fingerprint["settings"]["data"]),
         "evaluation": fingerprint["settings"]["evaluation"], "bags": fingerprint["settings"].get("bags"),
         "heads": specs, "normalization": normalization, "parameters": parameter_counts,
         "optimization": {"optimizer": "AdamW", "lr_schedule": "linear warmup from start_lr, then cosine to final_lr",
@@ -1509,6 +1527,9 @@ def run_test(folder, probes, probe_names, val_dataset, test_dataset, num_epochs,
         raise FileExistsError(f"`rescore.out` {rescore_out} already exists: a rescore writes a new folder.")
     checkpoint_path = os.path.join(folder, "best.pt")
     checkpoint = load_probe_checkpoint(checkpoint_path)
+    # The clip preprocessing first, for a clearer message than the fingerprint's (which also holds it): validation,
+    # test, a rescore and an external manifest are all read as the probe was trained.
+    check_probe_preprocessing(checkpoint.get("fingerprint"), fingerprint["settings"]["data"], checkpoint_path)
     provenance.check_fingerprint(checkpoint.get("fingerprint"), fingerprint, checkpoint_path,
                                  ignore=("settings.world_size",))
     rescored = None

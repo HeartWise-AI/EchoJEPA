@@ -4,11 +4,16 @@
 
 Each clip is read as the study probe reads it at evaluation: the first `frames_per_clip` frames at `frame_step`, or at
 `fps` (with `fractional_frame_step: true` at the exact rate, src/datasets/utils/frame_sampling.py); a short video is
-padded with black frames. Clips are resized and centre-cropped to `resolution`, no augmentation. With
+filled as `data.temporal_padding` says (default black frames; `loop` or `cycle`, see `VideoDataset`). With
+`data.square` (pad or resize) each frame is first made square. Clips are resized and centre-cropped to `resolution`,
+no augmentation. Set `temporal_padding` and `square` as the encoder was pretrained (`evals/clip_preprocessing.py`);
+the cache's meta records them when not the default, and RADAR's evaluation and validation refuse a cache read with
+other preprocessing than the training cache. With
 `data.spatial: full_squash` the centre crop is dropped instead: every frame is resized to `resolution` x `resolution`
 (the same bilinear resize, aspect not kept), so the whole frame is encoded, as in the 224 x 224 squashed videos
 EchoJEPA was pretrained on; the default `resize_centre_crop` keeps the short side's central 224/256 and less of the
-long side. The setting is recorded in the provenance (`transform: eval_full_squash`).
+long side. The setting is recorded in the provenance (`transform: eval_full_squash`); it is not combined with
+`data.square`.
 `data.resize` (only with `full_squash`) picks that resize: `bilinear` (default, the tokens of every earlier cache:
 the repository's `video_transforms.Resize`, which on decoded frames is `cv2.resize` with INTER_LINEAR, NOT antialiased,
 so a 636 x 434 or 1016 x 708 frame aliases at 224 x 224), `bicubic_aa` or `bilinear_aa` (`torch.nn.functional.
@@ -37,8 +42,9 @@ Two stages, so that several GPUs can share the work and an interrupted run loses
 `<out>` must be outside the repository: clip ids are file paths. Nothing printed names a clip or a study.
 
 Config (YAML): encoder {checkpoint, module_name, pretrain_kwargs, wrapper_kwargs}; data {frames_per_clip, frame_step
-or fps or clip_duration, fractional_frame_step, resolution, normalization, spatial, resize}; cache {token_grid,
-embed_dim, dtype, use_bfloat16}. `--checkpoint` overrides encoder.checkpoint.
+or fps or clip_duration, fractional_frame_step, resolution, normalization, spatial, resize, temporal_padding (default
+black), square (default null)}; cache {token_grid, embed_dim, dtype, use_bfloat16}. `--checkpoint` overrides
+encoder.checkpoint.
 
 Usage (one process per GPU, then once):
     CUDA_VISIBLE_DEVICES=0 python -m evals.radar_frozen.build_token_cache encode --config <yaml> --clips <table> \\
@@ -58,6 +64,7 @@ import pandas as pd
 import torch
 import yaml
 
+from evals import clip_preprocessing
 from src.datasets.radar_study_dataset import file_sha256, read_table
 from src.datasets.utils import color_order
 from src.datasets.radar_token_cache import TokenCache, TokenCacheWriter, move_file, write_file
@@ -84,6 +91,23 @@ def spatial_transform(data):
     if spatial != "full_squash":
         raise ValueError("data.resize applies only to data.spatial: full_squash.")
     return f"{SPATIAL[spatial]}_{resize}"
+
+
+def cache_preprocessing(meta):
+    """{temporal_padding, square} a token cache's clips were read with, from its meta (`provenance.data`). A cache
+    written before these keys were recorded (or a synthetic one without provenance) reads as black and no square."""
+    return clip_preprocessing.read(((meta or {}).get("provenance") or {}).get("data"))
+
+
+def check_same_preprocessing(meta, trained_meta, what):
+    """Refuse a token cache whose clips were read with other preprocessing than the cache a model trained on."""
+    trained = cache_preprocessing(trained_meta)
+    current = cache_preprocessing(meta)
+    if current != trained:
+        raise ValueError(f"{what} was read with clip preprocessing {clip_preprocessing.describe(current)}, but the "
+                         f"training cache with {clip_preprocessing.describe(trained)}: write it with the training "
+                         "cache's `data.temporal_padding` and `data.square`.")
+    return trained
 
 
 def chunk_of(clip_id, chunks):
@@ -138,7 +162,9 @@ def provenance(config, args, n_clips, n_excluded):
         "data": {"frames_per_clip": int(data.get("frames_per_clip", 16)), "frame_step": data.get("frame_step", 2),
                  "resolution": int(data.get("resolution", 224)),
                  "normalization": data.get("normalization") or DEFAULT_NORMALIZATION,
-                 "clip_sampling": "first_window", "transform": spatial_transform(data)},
+                 "clip_sampling": "first_window", "transform": spatial_transform(data),
+                 # only when not the default (black, no square), as `cache_preprocessing` reads a missing key.
+                 **clip_preprocessing.non_default(clip_preprocessing.read(data))},
         "use_bfloat16": bool(config["cache"].get("use_bfloat16", True)),
         "clips_sha256": file_sha256(args.clips), "split": args.split,
         "exclude_sha256": sorted(file_sha256(e) for e in args.exclude),
@@ -165,15 +191,19 @@ class ClipReader(torch.utils.data.Dataset):
         from src.datasets.video_study_dataset import make_clip_loader
         self.clip_ids = list(clip_ids)
         self.frames = int(data.get("frames_per_clip", 16))
-        self.loader = make_clip_loader(self.frames, **clip_timing(data), random_clip_sampling=False)
+        preprocessing = clip_preprocessing.read(data)
+        self.loader = make_clip_loader(self.frames, **clip_timing(data), random_clip_sampling=False,
+                                       temporal_padding=preprocessing["temporal_padding"])
         resolution = int(data.get("resolution", 224))
         normalization = data.get("normalization") or DEFAULT_NORMALIZATION
         self.squash = spatial_transform(data) != "eval"     # (an attribute, not a closure: workers pickle the reader)
         if self.squash:
+            if preprocessing["square"] is not None:
+                raise ValueError("data.square is not combined with data.spatial: full_squash.")
             self.transform = full_squash_transform(resolution, normalization, data.get("resize", "bilinear"))
         else:
             self.transform = make_transforms(training=False, crop_size=resolution, num_views_per_clip=1,
-                                             normalize=normalization)
+                                             normalize=normalization, square=preprocessing["square"])
 
     def __len__(self):
         return len(self.clip_ids)
