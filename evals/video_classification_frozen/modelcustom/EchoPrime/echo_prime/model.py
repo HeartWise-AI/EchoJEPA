@@ -24,6 +24,19 @@ import transformers
 # Local module imports
 import utils
 
+
+class _PlainUnpickler(pickle.Unpickler):
+    """Refuses every global, so only builtin containers and scalars load and no pickled callable can run."""
+
+    def find_class(self, module, name):
+        raise pickle.UnpicklingError(f"{module}.{name} is not allowed in EchoPrime data files.")
+
+
+def load_plain_pickle(path):
+    with open(path, "rb") as f:
+        return _PlainUnpickler(f).load()
+
+
 class EchoPrime:
     def __init__(self, device=None, lang='en'):
         """
@@ -79,10 +92,10 @@ class EchoPrime:
         candidate_embeddings_p1=torch.load("model_data/candidates_data/candidate_embeddings_p1.pt", weights_only=True)
         candidate_embeddings_p2=torch.load("model_data/candidates_data/candidate_embeddings_p2.pt", weights_only=True)
         self.candidate_embeddings=torch.cat((candidate_embeddings_p1,candidate_embeddings_p2),dim=0)
-        candidate_reports=pd.read_pickle("model_data/candidates_data/candidate_reports.pkl")
+        candidate_reports=load_plain_pickle("model_data/candidates_data/candidate_reports.pkl")
         self.candidate_reports = [utils.phrase_decode(vec_phr) for vec_phr in tqdm(candidate_reports)]
-        self.candidate_labels = pd.read_pickle("model_data/candidates_data/candidate_labels.pkl")
-        self.section_to_phenotypes = pd.read_pickle("assets/section_to_phenotypes.pkl")
+        self.candidate_labels = load_plain_pickle("model_data/candidates_data/candidate_labels.pkl")
+        self.section_to_phenotypes = load_plain_pickle("assets/section_to_phenotypes.pkl")
 
     def process_dicoms(self,INPUT):
         """
