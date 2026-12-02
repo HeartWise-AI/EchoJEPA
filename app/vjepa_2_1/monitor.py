@@ -45,6 +45,8 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from src.utils.checkpoint_loader import load_weights
+
 logger = getLogger()
 
 # Written by rank 0 in the run folder.
@@ -851,7 +853,7 @@ class FeatureMonitor:
             return
         try:
             # Plain values and tensors only: read without unpickling code, as every checkpoint read is.
-            state = torch.load(self.state_path, map_location="cpu", weights_only=True)
+            state = load_weights(self.state_path, map_location="cpu")
         except Exception as e:
             logger.warning(f"Monitor state not read ({type(e).__name__}); starting a new history.")
             return

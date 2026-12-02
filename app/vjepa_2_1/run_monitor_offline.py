@@ -57,6 +57,7 @@ from app.vjepa_2_1.monitor import (
     wandb_payload,
 )
 from src.datasets.video_dataset import TEMPORAL_PADDING_POLICIES
+from src.utils.checkpoint_loader import load_weights
 
 logger = logging.getLogger("run_monitor_offline")
 
@@ -94,8 +95,8 @@ def parse_checkpoint(spec):
 
 
 def read_checkpoint(path):
-    """The checkpoint on CPU, tensors only (`weights_only`: a checkpoint is not trusted to run code)."""
-    return torch.load(path, map_location="cpu", weights_only=True)
+    """The checkpoint on CPU, tensors only (`load_weights`: a checkpoint is not trusted to run code)."""
+    return load_weights(path, map_location="cpu")
 
 
 def strip_module(state):
@@ -198,7 +199,7 @@ def load_bank(out, step, clips_sha256):
     path = bank_path(out, step)
     if not os.path.exists(path):
         return None
-    saved = torch.load(path, map_location="cpu", weights_only=True)
+    saved = load_weights(path, map_location="cpu")
     if saved.get("clips_sha256") != clips_sha256:
         return None
     return saved["bank"].float()

@@ -7,8 +7,11 @@ preprocessing, and W&B (off by default)."""
 import csv
 import math
 import os
+import pickle
 import tempfile
+import types
 import unittest
+import warnings
 from unittest import mock
 
 import torch
@@ -138,6 +141,32 @@ class TestRunMonitorOffline(QuietLogs):
         path = save_checkpoint(os.path.join(self.tmp, "small.pth.tar"), other, 1, 1)
         with self.assertRaisesRegex(RuntimeError, "does not match"):
             self.run_offline(self.argv(path))
+
+    def test_checkpoints_banks_and_monitor_state_are_read_with_load_weights(self):
+        # `load_weights` refuses a TorchScript archive on every torch version; torch < 2.6 runs one even with
+        # `torch.load(weights_only=True)`.
+        archive = os.path.join(self.tmp, "archive.pt")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            torch.jit.save(torch.jit.script(torch.nn.Identity()), archive)
+        bank = os.path.join(self.tmp, "bank")
+        os.makedirs(os.path.join(bank, off.BANKS_DIR))
+        off.save_bank(bank, 5, "ckpt", "sha", torch.zeros(2, 3))
+        state = types.SimpleNamespace(state_path=archive, clips_sha256="sha", previous=None)
+        with mock.patch.object(off, "load_weights", wraps=off.load_weights) as read, \
+                mock.patch.object(mon, "load_weights", wraps=mon.load_weights) as read_state, \
+                warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            self.assertEqual(off.read_checkpoint(self.ckpts[2])["epoch"], 2)
+            self.assertEqual(off.load_bank(bank, 5, "sha").shape, (2, 3))
+            with self.assertRaises((pickle.UnpicklingError, RuntimeError)):
+                off.read_checkpoint(archive)
+            mon.FeatureMonitor._load_state(state, 0)       # refused: a warning and a new history
+        self.assertEqual(read.call_args_list, [mock.call(self.ckpts[2], map_location="cpu"),
+                                               mock.call(off.bank_path(bank, 5), map_location="cpu"),
+                                               mock.call(archive, map_location="cpu")])
+        read_state.assert_called_once_with(archive, map_location="cpu")
+        self.assertIsNone(state.previous)
 
     def test_the_preprocessing_is_required_and_a_step_needs_ipe_or_at(self):
         argv = self.argv(self.ckpts[2])
