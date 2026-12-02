@@ -4,9 +4,10 @@ The ordered steps that build the v2 pretraining manifests and run the first V-JE
 arm. Every command is run by hand. All outputs hold patient identifiers or paths, so they go under a private
 folder (`$R` below), never inside the repository. The paths below are placeholders.
 
-Only `retrain_manifests.py` was checked on synthetic data (`tests/data/test_retrain_manifests.py`). The steps below
-were not run for this document. The flags come from each script's argparse definitions. Runtimes marked
-*not measured* are estimates and should be replaced by the first measured value.
+The builders are tested on synthetic data (`tests/data/test_retrain_manifests.py`, `test_retrain_stills.py`,
+`test_build_pretrain_monitor.py`, `test_build_pretrain_exclusion.py`). The flags come from each script's argparse
+definitions. The stills arm was run with the 2-GPU configs of step 8. Runtimes marked *not measured* are estimates
+and should be replaced by the first measured value.
 
 ```bash
 PY=<python of the training environment>
@@ -360,5 +361,5 @@ split stays untouched until the selection protocol is frozen.
   `num_mask_tokens = len(mask) × len(dataset_fpcs)`. With the 10 family manifests that is 20 tokens instead of 2.
   The extra tokens are unused, which is harmless for scratch arms. But a continued arm (`init_checkpoint`, loaded
   strictly) cannot be view-balanced until this is changed (for example to count distinct frame counts).
-- **Production `score_validation`.** `evals.video_classification_frozen.score_validation` was used by the production
-  run but does not exist on this branch.
+- **Validation-only scoring.** `evals.video_classification_frozen.score_validation` (used by the production run)
+  scores a finished probe's selected epoch and head on the validation split without reading the test split.

@@ -432,6 +432,15 @@ class TestTrainerDiagnostics(QuietLogs):
         with self.assertRaisesRegex(ValueError, "Unknown diagnostics keys"):
             self.run_trainer(self.cfg(local_logs=True))
 
+    def test_an_exclusion_list_with_image_ranks_is_refused(self):
+        # Image ranks read `img_data.datasets`, so the exclusion check would not read the video manifests there.
+        cfg = self.cfg()
+        cfg["data"]["exclusion_list"] = os.path.join(self.folder, "exclusion_patients.csv")
+        cfg["img_data"] = {"datasets": [os.path.join(self.folder, "images.csv")], "batch_size": 1}
+        with self.assertRaisesRegex(NotImplementedError, "exclusion_list does not support image ranks"):
+            self.run_trainer(cfg)
+        self.assertFalse(os.path.exists(os.path.join(self.folder, "latest.pth.tar")))
+
 
 def v2(name):
     import yaml

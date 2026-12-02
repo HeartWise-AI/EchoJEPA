@@ -62,7 +62,7 @@ data:
   in_order: false
   pin_mem: true
   # Short videos are played in a loop (real frames repeated at the same step), not padded with
-  # black frames. The production branch also had loader_timeout: 900, which main does not read yet.
+  # black frames. `loader_timeout` is not set: the trainer default (900 s) is the production value.
   temporal_padding: cycle
 
 data_aug:

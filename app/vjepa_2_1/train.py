@@ -481,6 +481,9 @@ def main(args, resume_preempt=False):
     monitor_cfg = MonitorConfig.from_config(cfgs_diag.get("monitor"))
     if monitor_cfg is not None and cfgs_img_data is not None:
         raise NotImplementedError("diagnostics.monitor does not support image ranks (`img_data`).")
+    # Image ranks read `img_data.datasets` in place of `data.datasets`: the exclusion check would read those.
+    if cfgs_data.get("exclusion_list") and cfgs_img_data is not None:
+        raise NotImplementedError("data.exclusion_list does not support image ranks (`img_data`).")
     # Teacher/student checks beyond the two upstream feature metrics, at logging steps only.
     extended_diagnostics = local_diagnostics or collapse_guard is not None
     diagnostics_enabled = wandb_enabled or extended_diagnostics

@@ -65,8 +65,8 @@ from src.datasets.utils import exclusion_check, stills_check  # noqa: E402
 
 STILL_COLUMNS = ("still_id", "png_path", "manufacturer", "year")
 OPTIONAL_COLUMNS = ("study_id", "mode", "still_type", "split")
-# <root>/<year>/<patient>/<study>/<file>.<image extension>
-LAYOUT = re.compile(r"^/\S*/(\d{4})/([^/\s]+)/([^/\s]+)/[^/\s]+\.(?:png|jpg|jpeg)$", re.IGNORECASE)
+# <root>/<year>/<patient>/<study>/<file>.<image extension>: the study folder as the trainer's exclusion check reads it.
+LAYOUT = re.compile(exclusion_check.STUDY_FOLDER_LAYOUT + r"/[^/\s]+\.(?:png|jpg|jpeg)$", re.IGNORECASE)
 
 
 def now():

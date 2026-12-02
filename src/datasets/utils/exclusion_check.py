@@ -15,11 +15,15 @@ counts only, never identifiers.
 How a manifest row is mapped to a patient. Manifest rows are `<video_path> <label>` (the `VideoDataset`
 format; `::` is accepted as the separator too). Archive paths are `<root>/<year>/<patient>/<study>/<file>`,
 so the patient is the folder `patient_depth` parts from the end of the path (3) and the study the folder
-`study_depth` parts from the end (2). When a study map is given, the study folder is also looked up in it,
-and a row counts as excluded when EITHER patient is listed. A row with no patient from either side is
-unresolved; more than `max_unresolved` unresolved rows is an error (a row that cannot be mapped cannot be
-shown to be safe). A study whose path patient differs from its map patient means the path layout is not
-the one assumed: an error unless `allow_layout_mismatch`.
+`study_depth` parts from the end (2). With these default depths the patient folder is read only from a path
+that follows that layout (`STUDY_FOLDER_LAYOUT`: absolute, a 4-digit year folder); in any other path that
+folder is not a patient, so the row has no path patient. When a study map is given, the study folder is also
+looked up in it, and a row counts as excluded when EITHER patient is listed. A row with no patient from either
+side is unresolved; more than `max_unresolved` unresolved rows is an error (a row that cannot be mapped cannot
+be shown to be safe), so a manifest in another layout fails instead of passing with 0 excluded. A study whose
+path patient differs from its map patient means the path layout is not the one assumed: an error unless
+`allow_layout_mismatch`. A row in the layout whose study the map does not know is resolved by its path patient
+(the map may list only the held-out studies); the record counts those rows (`rows_not_in_study_map`).
 
 Identifiers are compared after normalisation: text; surrounding spaces and literal quote characters
 (`'`, `"`) removed; a float rendering `123.0` becomes `123`; zeros at the front removed. An id that names
@@ -39,6 +43,10 @@ PLACEHOLDERS = frozenset({"", "INCONNU", "N/A", "NA", "NAN", "NONE", "NULL", "UN
 PATIENTS_FILE = "exclusion_patients.csv"
 STUDY_MAP_FILE = "study_patient_map.csv"
 MANIFEST_FILE = "MANIFEST.json"
+# The study folder of an archive file, `<root>/<year>/<patient>/<study>`: absolute, a 4-digit year folder, no
+# whitespace (groups: year, patient, study). data/retrain_stills.py builds its still-path rule from it.
+STUDY_FOLDER_LAYOUT = r"^/\S*/(\d{4})/([^/\s]+)/([^/\s]+)"
+ARCHIVE_DEPTHS = (3, 2)  # (patient_depth, study_depth) of that layout
 
 
 class ExcludedPatientsError(ValueError):
@@ -173,7 +181,13 @@ def assert_no_excluded_patients(manifest_path, exclusion_csv, study_map=None, ex
         rows += n
     dirs = pd.DataFrame({"dir": pd.Series(list(counts.keys()), dtype="string"),
                          "rows": pd.Series(list(counts.values()), dtype="int64")})
-    dirs["path_patient"] = normalize_patient(_folder(dirs["dir"], patient_depth))
+    if (patient_depth, study_depth) == ARCHIVE_DEPTHS:
+        # Outside the archive layout the folder 3 parts up is not a patient (e.g. `/data/echo/<patient>/<file>`
+        # would give `data`): such a row has no path patient, so only the study map can resolve it.
+        on_layout = dirs["dir"].str.fullmatch(STUDY_FOLDER_LAYOUT).fillna(False).astype(bool)
+    else:  # depths chosen by the caller for its own layout
+        on_layout = pd.Series(True, index=dirs.index)
+    dirs["path_patient"] = normalize_patient(_folder(dirs["dir"], patient_depth)).where(on_layout)
     dirs["study"] = normalize_study(_folder(dirs["dir"], study_depth))
 
     excluded_by_map = pd.Series(False, index=dirs.index)
@@ -214,6 +228,8 @@ def assert_no_excluded_patients(manifest_path, exclusion_csv, study_map=None, ex
         "excluded_study_folders": int(excluded_rows.sum()),
         "excluded_patients": len(patients_hit),
         "unresolved_rows": int(dirs.loc[unresolved, "rows"].sum()),
+        "off_layout_rows": int(dirs.loc[~on_layout, "rows"].sum()),
+        "rows_not_in_study_map": int(dirs.loc[~mapped, "rows"].sum()) if pairs is not None else None,
         "layout_mismatch_studies": mismatch,
         "seconds": round(time.time() - start, 2),
     }
@@ -222,7 +238,9 @@ def assert_no_excluded_patients(manifest_path, exclusion_csv, study_map=None, ex
         problems.append(f"{record['excluded_rows']} rows ({record['excluded_study_folders']} studies, "
                         f"{record['excluded_patients']} patients) belong to excluded patients")
     if record["unresolved_rows"] > max_unresolved:
-        problems.append(f"{record['unresolved_rows']} rows cannot be mapped to a patient (allowed {max_unresolved})")
+        problems.append(f"{record['unresolved_rows']} rows cannot be mapped to a patient (allowed {max_unresolved}; "
+                        f"{record['off_layout_rows']} rows are not in the <root>/<year>/<patient>/<study>/<file> "
+                        "layout)")
     if mismatch and not allow_layout_mismatch:
         problems.append(f"{mismatch} studies have a path patient folder that differs from the study map: "
                         f"the path layout is not <root>/<year>/<patient>/<study>/<file>")

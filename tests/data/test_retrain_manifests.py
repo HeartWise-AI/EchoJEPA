@@ -38,8 +38,10 @@ V1_VIEWS = ("PSAX", "OTHER", "A4C", "PLAX_ZOOM", "A5C", "PLAX", "A2C", "A4C_ZOOM
 
 
 def clip(pid, sid, view, n, split="train", valid=True, vendor=GE):
+    # Videos in the archive layout <root>/<year>/<patient>/<study>/<file> the trainer's overlap check reads.
     return {"patient_id": pid, "study_id": sid, "split": split, "view": view, "in_inclusive": valid,
-            "video_path": f"/mp4/{pid}/{sid}/{n}.mp4", "dicom_path": f"/dcm/{pid}/{sid}/{n}.dcm", "vendor": vendor}
+            "video_path": f"/mp4/2020/{pid}/{sid}/{n}.mp4", "dicom_path": f"/dcm/{pid}/{sid}/{n}.dcm",
+            "vendor": vendor}
 
 
 def header(content="0001", measure=False, source=True, ecg=True, sop="1.2.840.10008.5.1.4.1.1.3.1",
@@ -67,7 +69,7 @@ class Fixture:
         for i in range(4):
             add(clip("P1", "S1", "A4C", i))
         add(clip("P1", "S2", "PLAX", 0))                                  # second study of P1: kept
-        add(clip("P1", "S2", "PLAX", 1), frame=hashlib.sha1(b"/mp4/P1/S2/0.mp4").hexdigest())  # duplicate
+        add(clip("P1", "S2", "PLAX", 1), frame=hashlib.sha1(b"/mp4/2020/P1/S2/0.mp4").hexdigest())  # duplicate
         add(clip("P1", "S2", "OTHER", 2), header(content="0000", source=False, ecg=False))     # analysis screen
         add(clip("P2", "S3", "OTHER", 0), header(measure=True))                                # measured
         add(clip("P2", "S3", "OTHER", 1), header(content="0041"))                              # 3D / multi-panel
@@ -92,11 +94,11 @@ class Fixture:
         self.write("base", self.base, "parquet")
         self.write("headers", pd.DataFrame(heads), "parquet")
         fr = pd.DataFrame(frames)
-        fr.loc[fr.video_path.eq("/mp4/P1/S1/3.mp4"), ["frame_status", "frame_sha1"]] = ["missing", None]
+        fr.loc[fr.video_path.eq("/mp4/2020/P1/S1/3.mp4"), ["frame_status", "frame_sha1"]] = ["missing", None]
         self.write("frames", fr, "parquet")
         self.write("exclusion", pd.DataFrame({"patient_id": ["'P6'", "P99"]}), "csv")
         self.write("study_map", pd.DataFrame({"study_id": ["S8"], "patient_id": ["P99"]}), "csv")
-        self.write("drop", pd.DataFrame({"avi_path": ["/mp4/P4/S5/2.mp4"]}), "csv")
+        self.write("drop", pd.DataFrame({"avi_path": ["/mp4/2020/P4/S5/2.mp4"]}), "csv")
 
     def write(self, name, df, ext):
         path = os.path.join(self.root, f"{name}.{ext}")
@@ -134,22 +136,22 @@ class BuildTest(unittest.TestCase):
         info, out = self.build()
         clips = pd.read_parquet(os.path.join(out, "clips.parquet")).set_index("video_path")
         reason = clips.drop_reason.to_dict()
-        self.assertEqual(reason["/mp4/P5/S6/0.mp4"], "base_split")
-        self.assertEqual(reason["/mp4/P4/S5/1.mp4"], "base_not_valid")
-        self.assertEqual(reason["/mp4/P6/S7/0.mp4"], "excluded_patient")
-        self.assertEqual(reason["/mp4/P7/S8/0.mp4"], "excluded_patient")          # through the study map
-        self.assertEqual(reason["/mp4/P4/S5/2.mp4"], "drop_list:deid_deleted")
-        self.assertEqual(reason["/mp4/P1/S1/3.mp4"], "video_unavailable")
-        self.assertEqual(reason["/mp4/P1/S2/2.mp4"], "analysis_screen")
-        self.assertEqual(reason["/mp4/P2/S3/0.mp4"], "measurement_header")
-        self.assertEqual(reason["/mp4/P2/S3/1.mp4"], "3d_multipanel")
-        self.assertEqual(reason["/mp4/P2/S3/3.mp4"], "multipanel_regions")
-        self.assertEqual(reason["/mp4/P2/S3/5.mp4"], "not_ultrasound_image")
-        self.assertEqual(reason["/mp4/P1/S2/1.mp4"], "duplicate_first_frame")
-        for kept in ("/mp4/P2/S3/2.mp4",            # colour Doppler (tissue + colour regions) stays
-                     "/mp4/P2/S3/4.mp4",            # another vendor's '0000' is no evidence alone
-                     "/mp4/P3/S4/20.mp4", "/mp4/P3/S4/21.mp4",  # blank first frames are never duplicates
-                     "/mp4/P1/S2/0.mp4"):           # the first of the duplicate pair
+        self.assertEqual(reason["/mp4/2020/P5/S6/0.mp4"], "base_split")
+        self.assertEqual(reason["/mp4/2020/P4/S5/1.mp4"], "base_not_valid")
+        self.assertEqual(reason["/mp4/2020/P6/S7/0.mp4"], "excluded_patient")
+        self.assertEqual(reason["/mp4/2020/P7/S8/0.mp4"], "excluded_patient")          # through the study map
+        self.assertEqual(reason["/mp4/2020/P4/S5/2.mp4"], "drop_list:deid_deleted")
+        self.assertEqual(reason["/mp4/2020/P1/S1/3.mp4"], "video_unavailable")
+        self.assertEqual(reason["/mp4/2020/P1/S2/2.mp4"], "analysis_screen")
+        self.assertEqual(reason["/mp4/2020/P2/S3/0.mp4"], "measurement_header")
+        self.assertEqual(reason["/mp4/2020/P2/S3/1.mp4"], "3d_multipanel")
+        self.assertEqual(reason["/mp4/2020/P2/S3/3.mp4"], "multipanel_regions")
+        self.assertEqual(reason["/mp4/2020/P2/S3/5.mp4"], "not_ultrasound_image")
+        self.assertEqual(reason["/mp4/2020/P1/S2/1.mp4"], "duplicate_first_frame")
+        for kept in ("/mp4/2020/P2/S3/2.mp4",            # colour Doppler (tissue + colour regions) stays
+                     "/mp4/2020/P2/S3/4.mp4",            # another vendor's '0000' is no evidence alone
+                     "/mp4/2020/P3/S4/20.mp4", "/mp4/2020/P3/S4/21.mp4",  # blank first frames are never duplicates
+                     "/mp4/2020/P1/S2/0.mp4"):           # the first of the duplicate pair
             self.assertTrue(clips.loc[kept, "keep"], kept)
         # Selection by study: both studies of P1 are in the manifest.
         kept = clips[clips.keep]
@@ -178,7 +180,7 @@ class BuildTest(unittest.TestCase):
 
     def test_the_overlap_check_catches_a_patient_the_table_names_differently(self):
         base = self.fx.base.copy()
-        base.loc[base.video_path.eq("/mp4/P6/S7/0.mp4"), "patient_id"] = "P8"  # table disagrees with the path
+        base.loc[base.video_path.eq("/mp4/2020/P6/S7/0.mp4"), "patient_id"] = "P8"  # table disagrees with the path
         self.fx.write("base", base, "parquet")
         self.fx.write("exclusion", pd.DataFrame({"patient_id": ["P6", "P5"]}), "csv")  # P5 (val) still matches
         with self.assertRaisesRegex(SystemExit, "overlap check"):
@@ -314,7 +316,8 @@ class BuildTest(unittest.TestCase):
 
     def test_missing_view_labels_can_be_dropped_and_counted_up_to_a_limit(self):
         views = self.fx.base[["video_path", "view"]]
-        unlabelled = ["/mp4/P1/S1/0.mp4", "/mp4/P3/S4/10.mp4", "/mp4/P5/S6/0.mp4"]  # the last is a val clip
+        # The last is a val clip.
+        unlabelled = ["/mp4/2020/P1/S1/0.mp4", "/mp4/2020/P3/S4/10.mp4", "/mp4/2020/P5/S6/0.mp4"]
         self.fx.write("views", views[~views.video_path.isin(unlabelled)], "parquet")
         with self.assertRaisesRegex(SystemExit, "2 kept clips have no view label, more than --drop-missing-views 1"):
             self.build("a", "--views", self.fx.paths["views"], "--drop-missing-views", "1")
@@ -380,14 +383,14 @@ class BuildTest(unittest.TestCase):
 
     def test_new_view_labels_replace_the_base_and_unmapped_views_stop_the_build(self):
         views = self.fx.base[["video_path"]].assign(predicted_class="A4C")
-        views.loc[views.video_path.eq("/mp4/P1/S1/0.mp4"), "predicted_class"] = "PSAX_MV"
+        views.loc[views.video_path.eq("/mp4/2020/P1/S1/0.mp4"), "predicted_class"] = "PSAX_MV"
         self.fx.write("views", views, "csv")
         with self.assertRaisesRegex(SystemExit, "PSAX_MV"):
             self.build("a", "--views", self.fx.paths["views"], "--views-column", "predicted_class",
                        "--families", FAMILIES, "--frames-per-clip", "16")
         info, out = self.build("b", "--views", self.fx.paths["views"], "--views-column", "predicted_class")
         clips = pd.read_parquet(os.path.join(out, "clips.parquet"))
-        self.assertEqual(clips.loc[clips.video_path.eq("/mp4/P1/S1/0.mp4"), "view"].item(), "PSAX_MV")
+        self.assertEqual(clips.loc[clips.video_path.eq("/mp4/2020/P1/S1/0.mp4"), "view"].item(), "PSAX_MV")
         self.assertIn("base_view", clips)
 
     def test_missing_view_labels_fail_unless_allowed(self):

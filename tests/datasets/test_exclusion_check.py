@@ -95,6 +95,33 @@ class ExclusionCheckTest(unittest.TestCase):
         self.assertIn("1 rows (1 studies, 1 patients)", str(ctx.exception))
         self.assertNotIn("cannot be mapped", str(ctx.exception))
 
+    def test_another_path_layout_fails_instead_of_passing_with_none_excluded(self):
+        # `/data/echo/<patient>/<file>`: the folder 3 parts up is `data`, not a patient. Patient 123 is listed.
+        pd.DataFrame({"patient_id": ["123"], "sources": ["archive:val"]}).to_csv(self.listed, index=False)
+        self.write_manifest_json()
+        rows = ["/data/echo/123/clip.mp4"]
+        for study_map in (False, "auto"):   # without a map, and with one that does not know the study
+            with self.subTest(study_map=study_map):
+                with self.assertRaises(ExcludedPatientsError) as ctx:
+                    assert_no_excluded_patients(self.manifest(rows), self.listed, study_map=study_map)
+                message = str(ctx.exception)
+                self.assertIn("1 rows cannot be mapped to a patient", message)
+                self.assertIn("1 rows are not in the <root>/<year>/<patient>/<study>/<file> layout", message)
+        # Other layouts without a year folder, or relative paths, are not read as the archive layout either.
+        for row in ("/mp4/123/st/clip.mp4", "data/2020/123/st/clip.mp4", "/data/20201/123/st/clip.mp4"):
+            with self.subTest(row=row), self.assertRaises(ExcludedPatientsError):
+                assert_no_excluded_patients(self.manifest([row]), self.listed, study_map=False)
+
+    def test_the_map_resolves_rows_outside_the_layout_and_counts_studies_it_does_not_know(self):
+        rows = ["/data/echo/1.1/clip.mp4", video(2010, 101, "9.9", 1), video(2010, 101, "9.9", 2)]
+        record = assert_no_excluded_patients(self.manifest(rows), self.listed)
+        self.assertEqual((record["off_layout_rows"], record["unresolved_rows"]), (1, 0))   # 1.1: patient 101 (map)
+        self.assertEqual(record["rows_not_in_study_map"], 2)   # 9.9 is resolved by its path patient
+        with self.assertRaisesRegex(ExcludedPatientsError, "belong to excluded patients"):
+            assert_no_excluded_patients(self.manifest(["/data/echo/1.2/clip.mp4"]), self.listed)   # patient 102
+        self.assertIsNone(assert_no_excluded_patients(self.manifest(rows[1:]), self.listed,
+                                                      study_map=False)["rows_not_in_study_map"])
+
     def test_changed_list_is_refused(self):
         with open(self.listed, "a") as f:
             f.write("999,extra\n")
