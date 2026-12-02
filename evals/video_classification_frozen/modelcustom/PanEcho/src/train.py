@@ -14,7 +14,7 @@ from sklearn.utils import compute_class_weight
 from dataset import EchoDataset
 from ddp_utils import is_main_process, setup_for_distributed
 from models import FrameTransformer, MultiTaskModel
-from utils import Task, set_seed, worker_init_fn, val_worker_init_fn, train, validate, evaluate
+from utils import Task, load_tasks, set_seed, worker_init_fn, val_worker_init_fn, train, validate, evaluate
 
 def init_distributed():
     dist_url = 'env://'  # default
@@ -82,8 +82,7 @@ def main(args):
     val_df = pd.read_csv(os.path.join(args.data_dir, '041824_val_labels.csv'))
     test_df = pd.read_csv(os.path.join(args.data_dir, '041824_test_labels.csv'))
 
-    tasks = np.load(os.path.join(args.data_dir, '041824_tasks.npy'), allow_pickle=True)
-    tasks = [t for t in tasks if t.task_name not in ['HCM-MRI-confirmed-or-suggestive', 'Amyloid']]
+    tasks = [t for t in load_tasks() if t.task_name not in ['HCM-MRI-confirmed-or-suggestive', 'Amyloid']]
 
     # Create datasets
     train_dataset    = EchoDataset(data_dir=args.data_dir, data_df=train_df, tasks=tasks, split='train', clip_len=args.clip_len, num_clips=args.num_clips, augment=args.augment, normalization=args.normalization, train=True)

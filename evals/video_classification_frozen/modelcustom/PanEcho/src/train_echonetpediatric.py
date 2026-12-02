@@ -15,7 +15,7 @@ from sklearn.utils import compute_class_weight
 from dataset import EchoNetPediatricDataset
 from ddp_utils import is_main_process, setup_for_distributed
 from models import FrameTransformer, MultiTaskModel
-from utils import Task, set_seed, worker_init_fn, val_worker_init_fn, train_echonetpediatric, validate_echonetpediatric, evaluate_echonetpediatric
+from utils import Task, load_tasks, set_seed, worker_init_fn, val_worker_init_fn, train_echonetpediatric, validate_echonetpediatric, evaluate_echonetpediatric
 
 def init_distributed():
     dist_url = 'env://'  # default
@@ -99,8 +99,7 @@ def main(args):
     data_df = pd.concat([a4c_data_df, psax_data_df], axis=0).reset_index(drop=True)
     data_df = data_df.rename(columns={'Split': 'fold'})
 
-    tasks = np.load('/mnt/nfs_echo_yale/010624_multiview_preprocessed/041824_tasks.npy', allow_pickle=True)
-    tasks = [t for t in tasks if t.task_name == 'EF']
+    tasks = [t for t in load_tasks() if t.task_name == 'EF']
 
     # If resuming training, start from last fold in progress. Otherwise, start from fold 0
     start_fold = 0

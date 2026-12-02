@@ -1,5 +1,6 @@
 import os
 import gc
+import json
 import random
 import time
 
@@ -16,6 +17,8 @@ from sklearn import metrics
 
 from ddp_utils import all_gather, is_main_process
 
+TASKS_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'content', 'tasks.json')
+
 class Task():
     """Echocardiography interpretation task object."""
     def __init__(self, task_name, task_type, class_names, mean=np.nan):
@@ -24,6 +27,11 @@ class Task():
         self.class_names = class_names  # ndarray
         self.class_indices = np.arange(class_names.size)
         self.mean = mean
+
+def load_tasks():
+    with open(TASKS_PATH) as f:
+        task_dict = json.load(f)
+    return [Task(t, task_dict[t]['task_type'], np.array(task_dict[t]['class_names']), task_dict[t]['mean']) for t in task_dict]
 
 def merge_task_dicts(d):
     merged_dict = {}
