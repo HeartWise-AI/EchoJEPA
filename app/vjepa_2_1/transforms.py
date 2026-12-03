@@ -22,6 +22,7 @@ def make_transforms(
     motion_shift=False,
     crop_size=224,
     normalize=((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
+    square=None,
 ):
     _frames_augmentation = VideoTransform(
         random_horizontal_flip=random_horizontal_flip,
@@ -32,11 +33,21 @@ def make_transforms(
         motion_shift=motion_shift,
         crop_size=crop_size,
         normalize=normalize,
+        square=square,
     )
     return _frames_augmentation
 
 
 class VideoTransform(object):
+    """Pretraining clip augmentation: random resized crop (area `random_resize_scale`, aspect
+    `random_resize_aspect_ratio`) resized to `crop_size`, optional flip, normalization, optional erasing.
+
+    `square` (off by default) makes each frame square before the crop
+    (`src.datasets.utils.video.transforms.square_frames`): "pad" (or true) pads the short side
+    with black, "resize" stretches it. Without it, a crop of aspect about 1 on a wide echo frame
+    (about 1.44:1) keeps at most the frame height in width, i.e. it always loses the sector's sides.
+    """
+
     def __init__(
         self,
         random_horizontal_flip=True,
@@ -47,7 +58,9 @@ class VideoTransform(object):
         motion_shift=False,
         crop_size=224,
         normalize=((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
+        square=None,
     ):
+        self.square = video_transforms.resolve_square_mode(square)
         self.random_horizontal_flip = random_horizontal_flip
         self.random_resize_aspect_ratio = random_resize_aspect_ratio
         self.random_resize_scale = random_resize_scale
@@ -88,6 +101,9 @@ class VideoTransform(object):
             buffer = np.array(buffer)  # H W C
             buffer = np.expand_dims(buffer, axis=0)  # T H W C where T=1
             buffer = torch.tensor(buffer, dtype=torch.float32)
+
+        # T H W C, before any pixel change: padding is black in raw pixel values.
+        buffer = video_transforms.square_frames(buffer, self.square)
 
         if self.auto_augment:
             buffer = [transforms.ToPILImage()(frame) for frame in buffer]

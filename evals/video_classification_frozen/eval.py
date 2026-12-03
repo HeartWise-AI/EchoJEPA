@@ -35,11 +35,13 @@ import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import default_collate
 
+from evals import clip_preprocessing
 from evals.video_classification_frozen import metrics as probe_metrics
 from evals.video_classification_frozen import provenance
 from evals.video_classification_frozen.models import init_module
 from evals.video_classification_frozen.utils import make_transforms
 from src.datasets.data_manager import init_data
+from src.datasets.video_dataset import DEFAULT_LOADER_TIMEOUT, dataloader_timeout
 from src.models.attentive_pooler import AttentiveClassifier
 from src.models.attentive_pooler import AttentiveRegressor
 from src.models.linear_pooler import LinearClassifier, LinearRegressor
@@ -192,6 +194,8 @@ def main(args_eval, resume_preempt=False):
     resume_checkpoint = args_eval.get("resume_checkpoint", False) or resume_preempt
     eval_tag = args_eval.get("tag", None)
     num_workers = args_eval.get("num_workers", 12)
+    # Seconds without any batch before a loader raises (0: never); see src/datasets/video_dataset.py.
+    loader_timeout = args_eval.get("loader_timeout", DEFAULT_LOADER_TIMEOUT)
 
     # -- PRETRAIN
     args_pretrain = args_eval.get("model_kwargs")
@@ -233,9 +237,18 @@ def main(args_eval, resume_preempt=False):
     frames_per_clip = args_data.get("frames_per_clip", 16)
     frame_step = args_data.get("frame_step", 4)
     duration = args_data.get("clip_duration", None)
+    # `fps` (or `clip_duration`) replaces `frame_step`; `fractional_frame_step` samples at the exact rate
+    # (docs/frame_sampling.md).
+    fps = args_data.get("fps")
+    if fps is not None or duration is not None:
+        frame_step = None
+    fractional_frame_step = bool(args_data.get("fractional_frame_step", False))
     num_views_per_segment = args_data.get("num_views_per_segment", 1)
     normalization = args_data.get("normalization", None)
-    
+    # Clip preprocessing as the encoder was pretrained (`evals/clip_preprocessing.py`): `temporal_padding` (black or
+    # loop) and `square` (null, pad or resize), both in `experiment.data`; absent keys keep black and no square.
+    preprocessing = clip_preprocessing.read(args_data)
+
     # --- NEW: Get Mean/Std from config ---
     target_mean = args_data.get("target_mean", None)
     target_std = args_data.get("target_std", None)
@@ -433,6 +446,8 @@ def main(args_eval, resume_preempt=False):
         frames_per_clip=frames_per_clip,
         frame_step=frame_step,
         eval_duration=duration,
+        fps=fps,
+        fractional_frame_step=fractional_frame_step,
         num_segments=num_segments,
         num_views_per_segment=1,
         allow_segment_overlap=True,
@@ -442,6 +457,8 @@ def main(args_eval, resume_preempt=False):
         training=True,
         num_workers=num_workers,
         normalization=normalization,
+        **preprocessing,
+        loader_timeout=loader_timeout,
     )
     val_loader, _ = make_dataloader(
         dataset_type=dataset_type,
@@ -451,6 +468,8 @@ def main(args_eval, resume_preempt=False):
         frame_step=frame_step,
         num_segments=num_segments,
         eval_duration=duration,
+        fps=fps,
+        fractional_frame_step=fractional_frame_step,
         num_views_per_segment=num_views_per_segment,
         allow_segment_overlap=True,
         batch_size=batch_size,
@@ -459,6 +478,8 @@ def main(args_eval, resume_preempt=False):
         training=False,
         num_workers=num_workers,
         normalization=normalization,
+        **preprocessing,
+        loader_timeout=loader_timeout,
     )
     ipe = len(train_loader)
     logger.info(f"Dataloader created... iterations per epoch: {ipe}")
@@ -503,7 +524,12 @@ def main(args_eval, resume_preempt=False):
         "classifier": dict(args_classifier),
         "clips": {"dataset_type": dataset_type, "resolution": resolution, "frames_per_clip": frames_per_clip,
                   "frame_step": frame_step, "clip_duration": duration, "num_segments": num_segments,
-                  "num_views_per_segment": num_views_per_segment, "normalization": normalization},
+                  "num_views_per_segment": num_views_per_segment, "normalization": normalization,
+                  # only when not the default, so the fingerprints of earlier probes stay as they were.
+                  **clip_preprocessing.non_default(preprocessing),
+                  # Only when set, so the fingerprints of probes run without them stay as they were.
+                  **({"fps": fps} if fps is not None else {}),
+                  **({"fractional_frame_step": True} if fractional_frame_step else {})},
         "optimization": {"batch_size": batch_size, "num_epochs": num_epochs, "use_bfloat16": use_bfloat16,
                          "use_focal_loss": use_focal_loss, "multihead_kwargs": args_opt.get("multihead_kwargs")},
         "evaluation": {"low_ef_below": low_ef_below, "ef_ranges": list(ef_ranges),
@@ -532,6 +558,10 @@ def main(args_eval, resume_preempt=False):
         )
         if not val_only:
             provenance.check_fingerprint(history.get("fingerprint"), fingerprint, f"The probe in {folder}")
+        else:
+            # `val_only` skips the fingerprint (it may score other manifests), but never reads clips otherwise than
+            # the probe was trained on.
+            check_probe_preprocessing(history.get("fingerprint"), preprocessing, f"The probe {latest_path}")
         for _ in range(start_epoch * ipe):
             [s.step() for s in scheduler]
             [wds.step() for wds in wd_scheduler]
@@ -547,6 +577,7 @@ def main(args_eval, resume_preempt=False):
             args_eval, checkpoint, manifests, fingerprint, video_index, seed, parameter_counts, opt_kwargs,
             batch_size, world_size, num_epochs, low_ef_below, targets, selection,
         )
+        run_info["preprocessing"] = dict(preprocessing)  # always explicit here, also on the defaults
         if not test_only:
             save_run_record(folder, args_eval, run_info, fresh=start_epoch == 0)
 
@@ -581,6 +612,8 @@ def main(args_eval, resume_preempt=False):
             frame_step=frame_step,
             num_segments=num_segments,
             eval_duration=duration,
+            fps=fps,
+            fractional_frame_step=fractional_frame_step,
             num_views_per_segment=num_views_per_segment,
             allow_segment_overlap=True,
             batch_size=batch_size,
@@ -589,6 +622,8 @@ def main(args_eval, resume_preempt=False):
             training=False,
             num_workers=num_workers,
             normalization=normalization,
+            **preprocessing,
+            loader_timeout=loader_timeout,
         )
         if video_index is not None:
             check_split(video_index, test_loader.dataset, "test")
@@ -600,6 +635,7 @@ def main(args_eval, resume_preempt=False):
             val_dataset=val_loader.dataset,
             batch_size=batch_size,
             num_workers=num_workers,
+            loader_timeout=loader_timeout,
             checkpoint_path=os.path.join(folder, "best.pt"),
             task_type=task_type,
             use_bfloat16=use_bfloat16,
@@ -757,6 +793,7 @@ def main(args_eval, resume_preempt=False):
                 rank=rank,
                 world_size=world_size,
                 studies=val_studies,
+                loader_timeout=loader_timeout,
             )
             val_heads = val[selected]
             val_acc_scalar = float(val_heads.min())
@@ -1144,7 +1181,7 @@ def _collate_loaded(batch):
 
 
 def score_videos(device, encoder, heads, dataset, batch_size, num_workers, use_bfloat16, task_type, rank,
-                 world_size):
+                 world_size, loader_timeout=DEFAULT_LOADER_TIMEOUT):
     """Score every video in `dataset` exactly once with each probe head. Each rank processes every
     `world_size`-th video, avoiding duplicate samples from distributed-sampler padding. Videos that
     fail to load are recorded as failures rather than replaced. Each video's prediction is the mean
@@ -1169,6 +1206,8 @@ def score_videos(device, encoder, heads, dataset, batch_size, num_workers, use_b
         num_workers=num_workers,
         collate_fn=_collate_loaded,
         pin_memory=True,
+        # A hung read raises instead of stalling the evaluation; a failed video is already counted.
+        timeout=dataloader_timeout(loader_timeout, num_workers),
     )
     indices, labels, predictions, failed = [], [], [[] for _ in modules], []
     for batch_indices, data, batch_failed in loader:
@@ -1221,7 +1260,7 @@ def score_videos(device, encoder, heads, dataset, batch_size, num_workers, use_b
 
 
 def validate(device, encoder, classifiers, dataset, batch_size, num_workers, use_bfloat16, target_mean,
-             target_std, rank, world_size, studies=None):
+             target_std, rank, world_size, studies=None, loader_timeout=DEFAULT_LOADER_TIMEOUT):
     """Validate every probe head for one epoch, scoring each video exactly once.
 
     For each head, compute the per-video MAE in EF percentage points, the L1 loss on z-scored
@@ -1231,7 +1270,7 @@ def validate(device, encoder, classifiers, dataset, batch_size, num_workers, use
     """
     indices, labels, predictions, failed = score_videos(
         device, encoder, classifiers, dataset, batch_size, num_workers, use_bfloat16, "regression", rank,
-        world_size,
+        world_size, loader_timeout=loader_timeout,
     )
     t_mean = target_mean if target_mean is not None else 0.0
     t_std = target_std if target_std is not None else 1.0
@@ -1292,6 +1331,7 @@ def run_test(
     wandb_run=None,
     step=0,
     fingerprint=None,
+    loader_timeout=DEFAULT_LOADER_TIMEOUT,
 ):
     """Score the test split once, with the epoch and head chosen on validation.
 
@@ -1311,8 +1351,10 @@ def run_test(
     """
     # First load the checkpoint onto CPU, then retrieve the validation score for every probe head
     # and choose the best head using validation only.
-    checkpoint = robust_checkpoint_loader(checkpoint_path, map_location=torch.device("cpu"))
+    checkpoint = load_probe_checkpoint(checkpoint_path)
     if fingerprint is not None:
+        # The clip preprocessing first, for a clearer message than the fingerprint's (which also holds it).
+        check_probe_preprocessing(checkpoint.get("fingerprint"), fingerprint["settings"]["clips"], checkpoint_path)
         # Every rank checks the same two fingerprints, so all ranks stop together.
         provenance.check_fingerprint(checkpoint.get("fingerprint"), fingerprint, checkpoint_path,
                                      ignore=("settings.world_size",))
@@ -1328,7 +1370,7 @@ def run_test(
 
     def score(split_dataset):
         return score_videos(device, encoder, [classifier], split_dataset, batch_size, num_workers, use_bfloat16,
-                            task_type, rank, world_size)
+                            task_type, rank, world_size, loader_timeout=loader_timeout)
 
     regression = task_type == "regression"
     val_scored = score(val_dataset) if regression and val_dataset is not None else None
@@ -1566,6 +1608,13 @@ def set_rng_state(state):
         torch.cuda.set_rng_state_all(state["cuda"])
 
 
+def check_probe_preprocessing(saved_fingerprint, current, what):
+    """Refuse to score a probe with other clip preprocessing (`temporal_padding`, `square`) than its fingerprint
+    records in `settings.clips`. A probe trained before these options (or before fingerprints) used the defaults."""
+    clips = ((saved_fingerprint or {}).get("settings") or {}).get("clips")
+    clip_preprocessing.check_same(clips, current, what, "`experiment.data.temporal_padding` and `square`")
+
+
 def check_split(index, dataset, split):
     """Validate that every manifest video exists in the video index and belongs to the expected split."""
     samples = getattr(dataset, "samples", None)
@@ -1635,12 +1684,19 @@ def _save_probe_checkpoints(save_dict, folder, is_best, rank, device):
         raise RuntimeError("Rank 0 could not save the probe checkpoint; stopping every rank.")
 
 
+def load_probe_checkpoint(path, mmap=False):
+    """A probe checkpoint (`latest.pt`, `best.pt`, an epoch snapshot) as `_save_probe_checkpoints` wrote it:
+    tensors and plain containers only, so it is read with `weights_only=True` (the default only from torch
+    2.6) and a file holding anything else, such as pickled code from an untrusted folder, is refused, not run."""
+    return robust_checkpoint_loader(path, map_location=torch.device("cpu"), weights_only=True, mmap=mmap)
+
+
 def check_finished(folder, num_epochs):
     """Refuse to test a probe that has not finished training, or whose `best.pt` is not the epoch
-    `latest.pt` records as the best (by epoch and validation score)."""
+    `latest.pt` records as the best (by epoch and validation score). Returns the `best.pt` it checked."""
     def saved(name):
         path = os.path.join(folder, name)
-        return torch.load(path, map_location="cpu", weights_only=False, mmap=True) if os.path.exists(path) else {}
+        return load_probe_checkpoint(path, mmap=True) if os.path.exists(path) else {}
 
     latest = saved("latest.pt")
     done = latest.get("epoch", 0)
@@ -1651,6 +1707,7 @@ def check_finished(folder, num_epochs):
     if (best.get("epoch"), best.get("best_val_acc")) != recorded:
         raise RuntimeError(f"`best.pt` holds epoch {best.get('epoch')}, but training selected epoch {recorded[0]} "
                            f"(validation {recorded[1]}): the folder does not hold the selected probe.")
+    return best
 
 
 def restore_best(folder, best_epoch):
@@ -1658,8 +1715,7 @@ def restore_best(folder, best_epoch):
     run stopped after saving an epoch's `best.pt` and before its `latest.pt`: that epoch is trained
     again, and `best.pt` goes back to the recorded best epoch, copied from its snapshot."""
     best_path = os.path.join(folder, "best.pt")
-    if (os.path.exists(best_path)
-            and torch.load(best_path, map_location="cpu", weights_only=False, mmap=True)["epoch"] == best_epoch):
+    if os.path.exists(best_path) and load_probe_checkpoint(best_path, mmap=True)["epoch"] == best_epoch:
         return
     snapshot = os.path.join(folder, f"epoch_{best_epoch:03d}.pt")
     if not os.path.exists(snapshot):
@@ -1675,7 +1731,7 @@ def checkpoint_reference(path, task_type, head_names, fingerprint, sha=None):
     """Describe a saved probe without its filesystem path using its file name, SHA-256,
     epoch, validation-selected head and score, and encoder checkpoint identity."""
     # Loads the checkpoint.
-    saved = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    saved = load_probe_checkpoint(path, mmap=True)
     # Gets the validation score of every head.
     val = np.asarray(saved["val_acc_per_head"], dtype=float)
     # Chooses the best head.
@@ -1693,7 +1749,7 @@ def checkpoint_reference(path, task_type, head_names, fingerprint, sha=None):
 
 
 def load_checkpoint(device, r_path, classifiers, opt, scaler, val_only=False):
-    checkpoint = robust_checkpoint_loader(r_path, map_location=torch.device("cpu"))
+    checkpoint = load_probe_checkpoint(r_path)
     logger.info(f"read-path: {r_path}")
 
     # -- loading classifier(s)
@@ -1709,7 +1765,8 @@ def load_checkpoint(device, r_path, classifiers, opt, scaler, val_only=False):
                 checkpoint.get("mean_val_acc", "NA"),
             )
         logger.info(f"loaded pretrained classifier (val_only) with msg: {msg}")
-        return classifiers, opt, scaler, 0, {}
+        # Only the fingerprint, for the preprocessing check of a validation-only run.
+        return classifiers, opt, scaler, 0, {"fingerprint": checkpoint.get("fingerprint")}
 
     epoch = int(checkpoint["epoch"])
     logger.info(f"loaded pretrained classifier from epoch {epoch} with msg: {msg}")
@@ -1742,7 +1799,7 @@ def load_checkpoint(device, r_path, classifiers, opt, scaler, val_only=False):
 
 def load_pretrained(encoder, pretrained, checkpoint_key="target_encoder"):
     logger.info(f"Loading pretrained model from {pretrained}")
-    checkpoint = robust_checkpoint_loader(pretrained, map_location="cpu")
+    checkpoint = robust_checkpoint_loader(pretrained, map_location="cpu", weights_only=True)
     try:
         pretrained_dict = checkpoint[checkpoint_key]
     except Exception:
@@ -1786,7 +1843,15 @@ def make_dataloader(
     num_workers=12,
     subset_file=None,
     normalization=None,
+    fps=None,
+    fractional_frame_step=False,
+    loader_timeout=DEFAULT_LOADER_TIMEOUT,
+    temporal_padding="black",
+    square=None,
 ):
+    """`temporal_padding` (black, loop or cycle) fills clips longer than their video; `square` (None, pad or resize) makes
+    frames square before the training crop and the evaluation resize (`evals/clip_preprocessing.py`). The defaults
+    read clips as before these options existed."""
     if normalization is None:
         normalization = DEFAULT_NORMALIZATION
 
@@ -1802,6 +1867,7 @@ def make_dataloader(
         motion_shift=False,
         crop_size=img_size,
         normalize=normalization,
+        square=square,
     )
 
     # Training: a random clip position in each segment, and each GPU's last incomplete batch
@@ -1817,12 +1883,16 @@ def make_dataloader(
         clip_len=frames_per_clip,
         frame_sample_rate=frame_step,
         duration=eval_duration,
+        fps=fps,
+        fractional_frame_step=fractional_frame_step,
         num_clips=num_segments,
         allow_clip_overlap=allow_segment_overlap,
         num_workers=num_workers,
         random_clip_sampling=sampling["clip_positions"] == "random",
         drop_last=sampling["drop_last"],
         subset_file=subset_file,
+        temporal_padding=temporal_padding,
+        loader_timeout=loader_timeout,
     )
     return data_loader, data_sampler
 

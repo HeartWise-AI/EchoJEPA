@@ -30,7 +30,7 @@ def load_pretrained(
     load_encoder=True,
 ):
     logger.info(f"Loading pretrained model from {r_path}")
-    checkpoint = robust_checkpoint_loader(r_path, map_location=torch.device("cpu"))
+    checkpoint = robust_checkpoint_loader(r_path, map_location=torch.device("cpu"), weights_only=True)
 
     epoch = checkpoint["epoch"]
 
@@ -76,7 +76,7 @@ def load_checkpoint(
     replace_kw=["backbone."],
 ):
     logger.info(f"Loading checkpoint from {r_path}")
-    checkpoint = robust_checkpoint_loader(r_path, map_location=torch.device("cpu"))
+    checkpoint = robust_checkpoint_loader(r_path, map_location=torch.device("cpu"), weights_only=True)
 
     epoch = checkpoint["epoch"]
 

@@ -53,7 +53,7 @@ def init_module(resolution, frames_per_clip, checkpoint, model_kwargs, wrapper_k
     model = vit.__dict__[model_name](img_size=resolution, num_frames=frames_per_clip, **kwargs)
     # Load the checkpoint.
     logger.info(f"Loading `{checkpoint_key}` from {checkpoint}")
-    saved = robust_checkpoint_loader(checkpoint, map_location="cpu")
+    saved = robust_checkpoint_loader(checkpoint, map_location="cpu", weights_only=True)
     if checkpoint_key not in saved:
         raise KeyError(f"{checkpoint} has no `{checkpoint_key}`; its entries are {sorted(saved)}.")
     # Handle wrapper prefixes introduced during training: during DDP(MultiSeqWrapper(encoder)), the actual

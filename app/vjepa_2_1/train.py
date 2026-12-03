@@ -23,28 +23,55 @@ import torch
 import torch.multiprocessing as mp
 import torch.nn.functional as F
 from app.vjepa.utils import grad_norm
+from src.utils.checkpoint_loader import robust_checkpoint_loader
 from app.vjepa_2_1.models.utils.masks_dist import compute_mask_distance
 from app.vjepa_2_1.models.utils.modules import Lambda_LinearWarmupHold
+from app.vjepa_2_1.monitor import (
+    MONITOR_COLUMNS,
+    FeatureMonitor,
+    MonitorConfig,
+    count_in_manifests,
+    define_summaries,
+    send_alert,
+    wandb_payload,
+)
 from app.vjepa_2_1.transforms import make_transforms
 from app.vjepa_2_1.utils import (
+    CollapseGuard,
     clip_grads_with_norm_,
+    AnchorProjector,
+    anchor_loss,
+    anchor_weight,
     feature_spread,
+    load_frozen_anchor,
+    load_frozen_teacher,
     init_opt,
     init_video_model,
     load_checkpoint,
     load_pretrained_weights,
     masked_l1_loss,
     normalize_nested,
+    relative_param_distance,
+    run_record,
     select_load_path,
+    teacher_student_diagnostics,
     token_validity,
 )
 from src.datasets.data_manager import init_data
+from src.datasets.utils import frame_sampling
+from src.datasets.video_dataset import (
+    DEFAULT_LOADER_TIMEOUT,
+    clip_index_stats,
+    recycled_frame_mask,
+    validate_temporal_padding,
+)
 from src.masks.multiseq_multiblock3d import MaskCollator
 from src.masks.utils import apply_masks
 from src.utils.distributed import any_rank_failed, global_sample_weighted_means, init_distributed
 from src.utils.logging import AverageMeter, CSVLogger, get_logger, gpu_timer
 from src.utils.wandb_logging import (
     PRIVATE_WANDB_SETTINGS,
+    STEP_METRIC,
     finish_wandb,
     init_wandb,
     log_input_clips,
@@ -70,6 +97,44 @@ torch.backends.cudnn.benchmark = True
 NORMALIZE = ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
 
 logger = get_logger(__name__, force=True)
+
+# Written in the run folder when `diagnostics.collapse_guard` stops a run.
+COLLAPSE_STOP_FILE = "collapse_stop.json"
+COLLAPSE_STOP_CHECKPOINT = "collapse_stop.pth.tar"
+# Written by rank 0 when `diagnostics.local_log` is on: all-rank means at every logging step.
+DIAGNOSTICS_FILE = "diagnostics.csv"
+# Appended by rank 0 at every job start when `diagnostics.run_record` is on.
+RUN_RECORD_FILE = "run_record.jsonl"
+REPO_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+# Columns of DIAGNOSTICS_FILE after epoch, itr and step; a missing value is written as nan.
+DIAGNOSTIC_COLUMNS = (
+    "loss", "loss_pred", "loss_context", "lambda_context", "lr", "wd",
+    "grad_norm", "grad_norm_max", "ema_momentum",
+    "clip_cosine", "effective_rank", "clip_cosine_last", "effective_rank_last",
+    "target_token_std", "pred_target_std_ratio", "student_teacher_rel_dist",
+    "loss_pred_level0", "loss_pred_level1", "loss_pred_level2", "loss_pred_level3",
+    "valid_token_frac", "padded_frame_frac", "collapse_bad_checks",
+)
+
+
+def _check_wandb_placeholders(cfgs_meta):
+    """Refuse W&B names still holding the `your_...` placeholders of the shipped configs, so a run
+    never logs to a project nobody chose."""
+    for key in ("wandb_project", "wandb_entity"):
+        value = cfgs_meta.get(key)
+        if isinstance(value, str) and value.startswith("your_"):
+            raise ValueError(f"meta.{key} is still the placeholder {value!r}; set your private W&B {key[6:]}.")
+
+
+def _write_json_atomically(payload, path):
+    import json
+
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(payload, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path)
 
 
 def _raise_if_non_finite_loss(loss, device):
@@ -135,6 +200,40 @@ def _raise_data_loading_retries_exhausted(error, max_retries):
     ) from error
 
 
+# Loading errors retried in a row, `DATA_LOADING_RETRY_DELAY` seconds apart, before the run stops.
+DATA_LOADING_RETRIES = 5
+DATA_LOADING_RETRY_DELAY = 5
+
+
+def _next_batch(loader, refresh, max_retries=DATA_LOADING_RETRIES, delay=DATA_LOADING_RETRY_DELAY):
+    """(batch, iterator): the next batch of the iterator `loader`, and the iterator to continue with.
+
+    An exhausted iterator is replaced by `refresh()` (a new pass over the data). Any other error (a
+    sample whose replacements all failed, a dead worker, a `DataLoader` timeout) is retried up to
+    `max_retries` times in a row; the next one raises `RuntimeError` with the error as its cause, so
+    the process fails and the driver can relaunch it from `latest.pth.tar`. A worker's error loses only
+    its own batch. After a timeout the same iterator waits again for the late batch, so a slow batch
+    still arrives, while a hung worker times out on every retry. A fresh iterator that is exhausted at
+    once is an error as well: refreshing it again would loop forever.
+    """
+    retries, refreshed = 0, False
+    while True:
+        try:
+            return next(loader), loader
+        except StopIteration:
+            if refreshed:
+                raise RuntimeError("The data loader yields no batch: the training set holds less than one "
+                                   "batch per rank.") from None
+            logger.info("Exhausted data loaders. Refreshing...")
+            loader, refreshed = refresh(), True
+        except Exception as e:
+            if retries >= max_retries:
+                _raise_data_loading_retries_exhausted(e, max_retries)
+            retries += 1
+            _log_data_loading_retry(e, retries, max_retries)
+            time.sleep(delay)
+
+
 def main(args, resume_preempt=False):
     # ----------------------------------------------------------------------- #
     #  PASSED IN PARAMS FROM CONFIG FILE
@@ -157,8 +256,19 @@ def main(args, resume_preempt=False):
             "Set `meta.init_checkpoint` (weights only, fresh optimizer and schedule) or "
             "`meta.read_checkpoint` (full resume of a run), not both."
         )
+    # Which checkpoint entry seeds the online encoder (`encoder` or `ema`), and whether the
+    # predictor may be loaded partially (only tensors whose shapes match).
+    init_encoder_key = cfgs_meta.get("init_encoder_key", "encoder")
+    init_predictor_partial = cfgs_meta.get("init_predictor_partial", False)
+    # `init_backbone: echojepa` = `init_checkpoint` is a V-JEPA 2.0-recipe encoder (EchoJEPA): its blocks load,
+    # 2.1-only tensors start fresh. `vjepa21` (default) = strict load of a 2.1 checkpoint.
+    init_backbone = cfgs_meta.get("init_backbone", "vjepa21")
+    if init_backbone not in ("vjepa21", "echojepa"):
+        raise ValueError(f"meta.init_backbone must be vjepa21 or echojepa, got {init_backbone!r}.")
     seed = cfgs_meta.get("seed", _GLOBAL_SEED)
     save_every_freq = cfgs_meta.get("save_every_freq", -1)
+    # Extra kept snapshots `e<N>.pth.tar` after these epochs (e.g. early probes), besides `save_every_freq`.
+    save_at_epochs = {int(e) for e in (cfgs_meta.get("save_at_epochs", None) or [])}
     skip_batches = cfgs_meta.get("skip_batches", -1)
     use_sdpa = cfgs_meta.get("use_sdpa", False)
     sync_gc = cfgs_meta.get("sync_gc", False)
@@ -166,6 +276,8 @@ def main(args, resume_preempt=False):
     # Log `num_log_videos` input videos at the first step of the run, then log `num_log_videos`
     # more every `log_video_freq` steps during that same epoch, if `log_video_freq > 0`.
     wandb_enabled = bool(cfgs_meta.get("wandb_project", None))
+    if wandb_enabled:
+        _check_wandb_placeholders(cfgs_meta)
     log_video_freq = cfgs_meta.get("log_video_freq", 0)
     # Input clips may contain protected data. Upload none unless a reviewed configuration
     # explicitly opts in with a positive value.
@@ -243,11 +355,24 @@ def main(args, resume_preempt=False):
     batch_size = cfgs_data.get("batch_size")
     tubelet_size = cfgs_data.get("tubelet_size")
     fps = cfgs_data.get("fps")
+    # Exact-rate clips (src/datasets/utils/frame_sampling.py); off by default so older runs reproduce.
+    fractional_frame_step = cfgs_data.get("fractional_frame_step", False)
+    # Saved in every checkpoint; a resume with other settings is refused (frame_sampling.check_resume).
+    clip_sampling = frame_sampling.sampling_record(fps, fractional_frame_step)
     crop_size = cfgs_data.get("crop_size", 224)
     patch_size = cfgs_data.get("patch_size")
     grid_size = crop_size // patch_size
     pin_mem = cfgs_data.get("pin_mem", False)
     num_workers = cfgs_data.get("num_workers", 1)
+    # How short videos fill their clip (docs/temporal_padding.md): "black" padding (the baseline,
+    # excluded from the loss), "loop" (the clip's real frames repeated) or "cycle" (the video played in a loop
+    # at the same frame step); under both, every frame is a valid loss target.
+    temporal_padding = validate_temporal_padding(cfgs_data.get("temporal_padding", "black"))
+    logger.info(f"{temporal_padding=}")
+    # Seconds without any batch before the loader raises into `_next_batch`'s retries (0: never);
+    # the default and its rationale are in src/datasets/video_dataset.py.
+    loader_timeout = cfgs_data.get("loader_timeout", DEFAULT_LOADER_TIMEOUT)
+    logger.info(f"{loader_timeout=}")
 
     # -- IMG DATA
     cfgs_img_data = args.get("img_data")
@@ -274,6 +399,8 @@ def main(args, resume_preempt=False):
     # Horizontal flipping is disabled by default because it creates anatomically
     # unrealistic mirrored views that the scanner does not produce.
     random_hflip = cfgs_data_aug.get("random_horizontal_flip", False)
+    # Make frames square before the random crop: None (default), "pad" or "resize".
+    square = cfgs_data_aug.get("square")
 
     # -- LOSS
     cfgs_loss = args.get("loss")
@@ -313,8 +440,53 @@ def main(args, resume_preempt=False):
     # Maximum combined gradient norm for the encoder and predictor.
     # `null` disables gradient clipping (upstream); otherwise larger gradients are scaled down to this value.
     clip_grad = cfgs_opt.get("clip_grad", None)
+    # Predictor warm-up: for the first `freeze_encoder_iters` global steps the online encoder
+    # receives no update (its gradients are dropped), so a freshly initialized predictor head
+    # cannot push large gradients into pretrained encoder weights. 0 disables it.
+    freeze_encoder_iters = int(cfgs_opt.get("freeze_encoder_iters", 0))
+    # Anti-collapse anchor (continued pretraining): a frozen copy of the released encoder
+    # (`meta.init_checkpoint`); the online encoder's context tokens are pulled towards its
+    # features with weight `weight`, decaying linearly to `final_weight` at the end of the run,
+    # starting when the encoder unfreezes. `weight: 0` (default) disables it.
+    cfgs_anchor = cfgs_opt.get("anchor", None) or {}
+    anchor_w0 = float(cfgs_anchor.get("weight", 0.0))
+    anchor_w1 = float(cfgs_anchor.get("final_weight", anchor_w0))
+    # Optional separate frozen teacher for the anchor term (teacher-quality distillation, e.g. Meta's
+    # V-JEPA 2.1 teaching an EchoJEPA student): `checkpoint`, `key` (default ema) and `model`
+    # (overrides of the model config used to build it, e.g. uniform_power / modality_embedding).
+    anchor_ckpt = cfgs_anchor.get("checkpoint", None)
+    anchor_key = cfgs_anchor.get("key", "ema")
+    anchor_model_overrides = cfgs_anchor.get("model", None) or {}
+    # Feature-collapse metrics of the EMA teacher (clip cosine, effective rank) written to the
+    # train log every `collapse_log_freq` steps (0: only with wandb).
+    collapse_log_freq = int(cfgs_opt.get("collapse_log_freq", 0))
     if clip_grad is not None and not float(clip_grad) > 0:
         raise ValueError(f"optimization.clip_grad must be a positive number or null, got {clip_grad!r}.")
+
+    # -- DIAGNOSTICS (optional). Without this section the trainer behaves as before: the feature
+    # metrics are computed and logged only to W&B, and only when W&B is enabled.
+    cfgs_diag = args.get("diagnostics") or {}
+    unknown_diag = set(cfgs_diag) - {"local_log", "collapse_guard", "run_record", "monitor"}
+    if unknown_diag:
+        raise ValueError(f"Unknown diagnostics keys {sorted(unknown_diag)}.")
+    # `local_log`: write the all-rank means of every logging step to `diagnostics.csv`, W&B or not.
+    local_diagnostics = bool(cfgs_diag.get("local_log", False))
+    # `collapse_guard`: stop the run when the target features collapse (see `CollapseGuard`).
+    collapse_guard = CollapseGuard.from_config(cfgs_diag.get("collapse_guard"))
+    # `run_record`: append the commit, config checksum and manifest checksums to `run_record.jsonl`.
+    record_run = bool(cfgs_diag.get("run_record", False))
+    # `monitor`: every `every_steps` updates, encode a fixed clip set with the teacher and log the
+    # spectrum (RankMe, alpha-ReQ, ...), LiDAR, drift and an optional cheap label probe under
+    # `monitor/` and to `monitor.csv` (see app/vjepa_2_1/monitor.py). Placeholder paths are refused.
+    monitor_cfg = MonitorConfig.from_config(cfgs_diag.get("monitor"))
+    if monitor_cfg is not None and cfgs_img_data is not None:
+        raise NotImplementedError("diagnostics.monitor does not support image ranks (`img_data`).")
+    # Image ranks read `img_data.datasets` in place of `data.datasets`: the exclusion check would read those.
+    if cfgs_data.get("exclusion_list") and cfgs_img_data is not None:
+        raise NotImplementedError("data.exclusion_list does not support image ranks (`img_data`).")
+    # Teacher/student checks beyond the two upstream feature metrics, at logging steps only.
+    extended_diagnostics = local_diagnostics or collapse_guard is not None
+    diagnostics_enabled = wandb_enabled or extended_diagnostics
     # ----------------------------------------------------------------------- #
 
     np.random.seed(seed)
@@ -417,6 +589,14 @@ def main(args, resume_preempt=False):
     log_file = os.path.join(folder, f"log_r{rank}.csv")
     latest_file = "latest.pth.tar"
     latest_path = os.path.join(folder, latest_file)
+    collapse_stop_path = os.path.join(folder, COLLAPSE_STOP_FILE)
+    # A run the collapse guard stopped stays stopped: an automatic restart would only resume the
+    # collapsed run. Read the file; move it away to resume on purpose.
+    if os.path.exists(collapse_stop_path):
+        raise RuntimeError(
+            f"{collapse_stop_path} exists: this run was stopped for representation collapse. "
+            "Read it, then move it away to resume this run on purpose."
+        )
 
     # Upstream silently initialized a fresh model when the pretraining checkpoint was unavailable,
     # or when `meta.load_checkpoint` was `False`, so a cooldown could train from random weights
@@ -436,9 +616,27 @@ def main(args, resume_preempt=False):
         ("%d", "gpu-time(ms)"),
         ("%d", "dataload-time(ms)"),
     )
+    # Values are means over all ranks, so rank 0 writes them for everyone.
+    diag_logger = None
+    if local_diagnostics and rank == 0:
+        diag_logger = CSVLogger(
+            os.path.join(folder, DIAGNOSTICS_FILE),
+            ("%d", "epoch"),
+            ("%d", "itr"),
+            ("%d", "step"),
+            *[("%.6g", name) for name in DIAGNOSTIC_COLUMNS],
+        )
+    current_run_record = None
+    if record_run and rank == 0:
+        import json
+
+        current_run_record = run_record(args, REPO_DIR)
+        with open(os.path.join(folder, RUN_RECORD_FILE), "a") as f:
+            f.write(json.dumps(current_run_record, sort_keys=True) + "\n")
+        logger.info(f"Run record: commit {current_run_record['git_commit']} (dirty: {current_run_record['git_dirty']})")
 
     # -- init model
-    encoder, predictor = init_video_model(
+    _model_kwargs = dict(
         uniform_power=uniform_power,
         use_mask_tokens=use_mask_tokens,
         num_mask_tokens=int(len(model_cfgs_mask) * len(model_fpcs)),
@@ -471,8 +669,22 @@ def main(args, resume_preempt=False):
         modality_embedding=modality_embedding,
         n_output_distillation=n_output_distillation,
     )
+    encoder, predictor = init_video_model(**_model_kwargs)
     target_encoder = copy.deepcopy(encoder)
     embed_dim_encoder = encoder.backbone.embed_dim
+    anchor_encoder = None
+    if anchor_w0 > 0:
+        if init_checkpoint is None and anchor_ckpt is None:
+            raise ValueError("`optimization.anchor` needs `checkpoint` or `meta.init_checkpoint` (the encoder to anchor to).")
+        if anchor_ckpt is not None:
+            teacher_kwargs = dict(_model_kwargs)
+            teacher_kwargs.update(anchor_model_overrides)
+            teacher, _ = init_video_model(**teacher_kwargs)
+            anchor_encoder = load_frozen_teacher(anchor_ckpt, teacher, encoder_key=anchor_key)
+            if teacher.backbone.embed_dim != encoder.backbone.embed_dim:
+                raise ValueError("anchor teacher and online encoder must have the same embed_dim.")
+        else:
+            anchor_encoder = load_frozen_anchor(init_checkpoint, copy.deepcopy(encoder), encoder_key=init_encoder_key)
 
     if init_checkpoint is not None:
         if is_anneal:
@@ -480,7 +692,15 @@ def main(args, resume_preempt=False):
                 "`init_checkpoint` and `is_anneal` cannot both be set; cooldown runs must start from `anneal_ckpt`."
             )
         if load_path is None:
-            load_pretrained_weights(init_checkpoint, encoder, predictor, target_encoder)
+            load_pretrained_weights(
+                init_checkpoint,
+                encoder,
+                predictor,
+                target_encoder,
+                encoder_key=init_encoder_key,
+                partial_predictor=init_predictor_partial,
+                partial_encoder=(init_backbone == "echojepa"),
+            )
         else:
             logger.info(f"Resuming from {load_path}; init_checkpoint {init_checkpoint} not used.")
 
@@ -508,7 +728,43 @@ def main(args, resume_preempt=False):
         motion_shift=motion_shift,
         crop_size=crop_size,
         normalize=NORMALIZE,
+        square=square,
     )
+
+    # -- refuse manifests that contain held-out patients (every rank, so all fail together)
+    exclusion_csv = cfgs_data.get("exclusion_list")
+    if exclusion_csv:
+        import json
+
+        from src.datasets.utils.exclusion_check import assert_no_excluded_patients
+
+        exclusion_record = assert_no_excluded_patients(dataset_paths, exclusion_csv, logger=logger)
+        if rank == 0:
+            with open(os.path.join(folder, "exclusion_check.json"), "w") as f:
+                json.dump(exclusion_record, f, indent=2)
+        if monitor_cfg is not None:
+            # The monitor clips (and so its labels) must come from patients the benchmarks do not evaluate.
+            monitor_record = assert_no_excluded_patients(monitor_cfg.clips, exclusion_csv, logger=logger)
+            if rank == 0:
+                with open(os.path.join(folder, "monitor_exclusion_check.json"), "w") as f:
+                    json.dump(monitor_record, f, indent=2)
+    elif monitor_cfg is not None:
+        logger.warning("diagnostics.monitor without data.exclusion_list: the monitor clips are not checked "
+                       "against the held-out patients.")
+
+    # -- stills (`data.stills`): image rows enter training only through a stills manifest built by
+    # data/retrain_stills.py, re-checked here (vendor allow-list, flagged stills, split, year, drop lists,
+    # exclusion list) on every rank, so all fail together. Without `data.stills` an image row is refused.
+    if cfgs_img_data is not None and cfgs_data.get("stills") is not None:
+        raise NotImplementedError("data.stills (stills as static clips) and img_data (image ranks) cannot be combined.")
+    from src.datasets.utils.stills_check import check_training_stills
+
+    stills_record = check_training_stills(cfgs_data, exclusion_csv)
+    if stills_record is not None:
+        logger.info(f"Stills check passed: {stills_record['stills']} stills, share {stills_record['share']}, "
+                    f"vendors {stills_record['vendors_allowed']}")
+        if rank == 0:
+            _write_json_atomically(stills_record, os.path.join(folder, "stills_check.json"))
 
     # -- init data-loaders/samplers
     (unsupervised_loader, unsupervised_sampler) = init_data(
@@ -531,7 +787,10 @@ def main(args, resume_preempt=False):
         # startup overhead each time.
         persistent_workers=cfgs_data.get("persistent_workers", False),
         in_order=cfgs_data.get("in_order", True),
+        fractional_frame_step=fractional_frame_step,
         log_dir=None,
+        temporal_padding=temporal_padding,
+        loader_timeout=loader_timeout,
     )
     try:
         _dlen = len(unsupervised_loader)
@@ -587,6 +846,18 @@ def main(args, resume_preempt=False):
         end_iter=lambda_end_iter,
     )
 
+    # Learned projector for a separate teacher (`optimization.anchor.checkpoint`; `projector: false` disables).
+    # DDP-wrapped like the encoder, so its gradients are averaged across GPUs; checkpoints hold the unwrapped
+    # module's state (same format as single-GPU runs).
+    anchor_proj = None
+    if anchor_encoder is not None and anchor_ckpt is not None and cfgs_anchor.get("projector", True):
+        anchor_proj = AnchorProjector(max(1, n_output_distillation), embed_dim_encoder).to(device)
+        optimizer.add_param_group({"params": list(anchor_proj.parameters()), "WD_exclude": False,
+                                   "weight_decay": wd, "lr_scale": float(cfgs_anchor.get("projector_lr_scale", 100.0))})
+        anchor_proj = DistributedDataParallel(anchor_proj)
+        logger.info(f"Anchor projector: {max(1, n_output_distillation)} x Linear({embed_dim_encoder}, "
+                    f"{embed_dim_encoder}), DDP over {world_size} process(es).")
+
     start_epoch = 0
     # Only a job that continues this run's own checkpoint reattaches to its wandb run;
     # a cooldown starting from `anneal_ckpt` is a new run and gets a new wandb run.
@@ -615,8 +886,18 @@ def main(args, resume_preempt=False):
             opt=optimizer,
             scaler=scaler,
             is_anneal=is_anneal and not resume_anneal,
+            clip_sampling=clip_sampling,
         )
         resuming_training = not is_anneal or resume_anneal
+        if anchor_proj is not None:
+            _ck = robust_checkpoint_loader(load_path, map_location=torch.device("cpu"), weights_only=True)
+            if "anchor_proj" not in _ck:
+                raise KeyError(f"{load_path} has no anchor_proj weights.")
+            _sd = _ck["anchor_proj"]
+            if not any(k.startswith("proj.") for k in _sd):  # single-GPU checkpoints before AnchorProjector
+                _sd = {f"proj.{k}": v for k, v in _sd.items()}
+            anchor_proj.module.load_state_dict(_sd, strict=True)
+            del _ck
         if not is_anneal or resume_anneal:
             for _ in range(start_epoch * ipe):
                 scheduler.step()
@@ -624,9 +905,24 @@ def main(args, resume_preempt=False):
                 next(momentum_scheduler)
                 mask_collator.step()
 
-    def save_checkpoint(epoch, path):
+    monitor = None
+    if monitor_cfg is not None:
+        monitor = FeatureMonitor(
+            monitor_cfg, folder, rank, world_size, device, embed_dim=embed_dim_encoder, frames=max_num_frames,
+            fps=fps, crop_size=crop_size, patch_size=patch_size, tubelet_size=tubelet_size,
+            temporal_padding=temporal_padding, square=square, cfgs_mask=cfgs_mask, dtype=dtype,
+            mixed_precision=mixed_precision, start_step=start_epoch * ipe,
+        )
+        if rank == 0:
+            in_train = count_in_manifests(monitor.paths, dataset_paths)
+            if in_train is not None:
+                logger.info(f"Monitor: {in_train} of {monitor.n} monitor clips are also in the training manifests.")
+
+    def save_checkpoint(epoch, path, extra=None):
         def save_on_rank_zero():
             save_dict = {
+                **(extra or {}),
+                **({"run_record": current_run_record} if current_run_record is not None else {}),
                 "encoder": encoder.state_dict(),
                 "predictor": predictor.state_dict(),
                 "opt": optimizer.state_dict(),
@@ -638,7 +934,10 @@ def main(args, resume_preempt=False):
                 "world_size": world_size,
                 "lr": lr,
                 "wandb_run_id": effective_wandb_run_id,
+                frame_sampling.CHECKPOINT_KEY: clip_sampling,
             }
+            if anchor_proj is not None:
+                save_dict["anchor_proj"] = anchor_proj.module.state_dict()
             _atomic_torch_save(save_dict, path)
 
         _run_rank_zero_checkpoint_save(save_on_rank_zero, rank, device)
@@ -669,7 +968,8 @@ def main(args, resume_preempt=False):
     try:
         wandb_run, effective_wandb_run_id = init_wandb(
             cfgs_meta,
-            args,
+            # The run config records the resolved policy even when the config file leaves it to the default.
+            {**args, "data": {**cfgs_data, "temporal_padding": temporal_padding}},
             rank,
             folder,
             resuming_training=resuming_training,
@@ -685,12 +985,56 @@ def main(args, resume_preempt=False):
         if wandb_init_error is not None:
             raise wandb_init_error
         raise RuntimeError("wandb initialization failed on another rank: aborting.")
+    if extended_diagnostics or monitor is not None:
+        # min, max and last of the health metrics in the run summary, so runs compare in one table.
+        define_summaries(wandb_run, STEP_METRIC, [
+            "train/loss", "train/loss_pred", "features/clip_cosine", "features/effective_rank",
+            "features/clip_cosine_last", "features/effective_rank_last", "features/target_token_std",
+            "features/pred_target_std_ratio", "optimization/student_teacher_rel_dist",
+            *(f"monitor/{name}" for name in MONITOR_COLUMNS if monitor is not None),
+        ])
+
+    def run_monitor(updates):
+        """Evaluate the monitor after `updates` optimizer updates (every rank joins)."""
+        metrics = monitor.evaluate(target_encoder, encoder, updates)
+        if metrics is None:  # not rank 0, or this evaluation failed (already logged)
+            return
+        log_scalars(wandb_run, wandb_payload(metrics), step=updates)
+        logger.info(
+            "Monitor after %d updates: rankme %.1f, lidar %.1f, mean cosine %.3f, ef ridge MAE %.2f, "
+            "view kNN acc %.3f, drift %.4f, %.0f s"
+            % (updates, *(metrics.get(k, float("nan")) for k in (
+                "rankme", "lidar", "mean_cosine", "probe/ef_ridge_mae", "probe/view_knn_acc",
+                "drift_cosine", "seconds")))
+        )
+        if metrics.get("plateau_new"):
+            tracker = monitor_cfg.plateau
+            text = (
+                f"After {updates} updates, none of {', '.join(tracker.metrics)} improved by more than "
+                f"{tracker.min_rel_improvement:.1%} over the last {tracker.window} monitor evaluations "
+                f"({tracker.window * monitor_cfg.every_steps} updates). Training continues; confirm with the "
+                "frozen probe on saved checkpoints."
+            )
+            logger.warning(f"Monitor plateau: {text}")
+            send_alert(wandb_run, "Pretraining monitor plateau", text, level="INFO")
+
+    if monitor is not None and monitor_cfg.at_start and start_epoch == 0:
+        run_monitor(0)  # the starting point: random init, `init_checkpoint` or `anneal_ckpt`
 
     trailing_losses = []
     step_count = 0
+    stop_reason = None  # set by the collapse guard
     # Since the last wandb log, track the largest gradient norm and the number of steps
     # where clipping occurred (how many steps `clip_grad` scaled down).
     grad_norm_max, clipped_steps = float("nan"), 0
+
+    def refresh_loader():
+        """A new pass over the data, once the current one is exhausted (`_next_batch`)."""
+        if "airstore" in dataset_type.lower():
+            unsupervised_sampler.increase_epoch()
+        else:
+            unsupervised_sampler.set_epoch(epoch)
+        return iter(unsupervised_loader)
 
     # -- TRAINING LOOP
     for epoch in range(start_epoch, num_epochs):
@@ -703,31 +1047,16 @@ def main(args, resume_preempt=False):
         data_elapsed_time_meter = AverageMeter()
         valid_meter = AverageMeter()    # fraction of tokens not built from padding.
         padded_meter = AverageMeter()   # fraction of frames that are black padding.
+        # From `clip_indices` (`clip_index_stats`): distinct source frames, recycled (looped) frames,
+        # and wraparound junctions per clip. Unique + recycled + padded frame fractions sum to 1.
+        unique_meter = AverageMeter()
+        recycled_meter = AverageMeter()
+        junction_meter = AverageMeter()
 
         for itr in range(ipe):
             itr_start_time = time.time()
 
-            iter_retries = 0
-            iter_successful = False
-            while not iter_successful:
-                try:
-                    sample = next(loader)
-                    iter_successful = True
-                except StopIteration:
-                    logger.info("Exhausted data loaders. Refreshing...")
-                    if "airstore" in dataset_type.lower():
-                        unsupervised_sampler.increase_epoch()
-                    else:
-                        unsupervised_sampler.set_epoch(epoch)
-                    loader = iter(unsupervised_loader)
-                except Exception as e:
-                    NUM_RETRIES = 5
-                    if iter_retries < NUM_RETRIES:
-                        iter_retries += 1
-                        _log_data_loading_retry(e, iter_retries, NUM_RETRIES)
-                        time.sleep(5)
-                    else:
-                        _raise_data_loading_retries_exhausted(e, NUM_RETRIES)
+            sample, loader = _next_batch(loader, refresh_loader)
 
             for _fpc_sample in sample:
                 bs, fpc = _fpc_sample[0][-1][0].size()
@@ -735,7 +1064,7 @@ def main(args, resume_preempt=False):
 
             def load_clips():
                 all_clips, all_masks_enc, all_masks_pred, all_valid = [], [], [], []
-                valid_frac, padded_frac = [], []
+                valid_frac, padded_frac, unique_frac, recycled_frac, junctions = [], [], [], [], []
                 for fpc_sample in sample:
                     udata, masks_enc, masks_pred = fpc_sample
                     all_clips += [udata[0][0].to(device, non_blocking=True)]
@@ -751,9 +1080,16 @@ def main(args, resume_preempt=False):
                     # Measured on the CPU copy, so logging it never waits on the GPU.
                     valid_frac += [v.mean(dim=(1, 2))]
                     padded_frac += [(udata[-1][0] < 0).float().mean(dim=1)]
+                    stats = clip_index_stats(udata[-1][0])
+                    unique_frac += [stats["unique_frame_frac"]]
+                    recycled_frac += [stats["recycled_frame_frac"]]
+                    junctions += [stats["loop_junctions"]]
                     all_valid += [v.to(device, non_blocking=True)]
                 valid_meter.update(float(torch.cat(valid_frac).mean()))
                 padded_meter.update(float(torch.cat(padded_frac).mean()))
+                unique_meter.update(float(np.concatenate(unique_frac).mean()))
+                recycled_meter.update(float(np.concatenate(recycled_frac).mean()))
+                junction_meter.update(float(np.concatenate(junctions).mean()))
                 return all_clips, all_masks_enc, all_masks_pred, all_valid
 
             clips, masks_enc, masks_pred, valid = load_clips()
@@ -769,6 +1105,8 @@ def main(args, resume_preempt=False):
                         num_videos=num_log_videos,
                         # Report black padding frames (`clip_index == -1`) separately from repeated real frames.
                         padded=[fpc_sample[0][-1][0] == -1 for fpc_sample in sample],
+                        # Looped frames repeat on purpose: keep them out of the repeated-frame check.
+                        recycled=[torch.from_numpy(recycled_frame_mask(s[0][-1][0])) for s in sample],
                     )
 
             if sync_gc and (itr + 1) % GARBAGE_COLLECT_ITR_FREQ == 0:
@@ -776,7 +1114,7 @@ def main(args, resume_preempt=False):
                 gc.collect()
 
             # Every `log_freq` steps and at the end of each epoch: the same steps on every rank.
-            log_step = wandb_enabled and ((itr % log_freq == 0) or (itr == ipe - 1))
+            log_step = diagnostics_enabled and ((itr % log_freq == 0) or (itr == ipe - 1))
 
             def train_step():
                 _new_lr = scheduler.step()
@@ -818,7 +1156,7 @@ def main(args, resume_preempt=False):
 
                         if predict_all:
                             z_context = normalize_nested(z_context, embed_dim)
-                    return z_pred, z_context
+                    return z_pred, z_context, z
 
                 def loss_fn(z, h, masks_to_apply, cls_loss, d_weights, valid):
                     if cls_loss:
@@ -866,7 +1204,7 @@ def main(args, resume_preempt=False):
                 # Step 1. Forward
                 with torch.cuda.amp.autocast(dtype=dtype, enabled=mixed_precision):
                     h = forward_target(clips)
-                    z_pred, z_context = forward_context(clips)
+                    z_pred, z_context, z_enc = forward_context(clips)
                     loss = 0
                     loss_pred = loss_fn(
                         z_pred,
@@ -902,9 +1240,30 @@ def main(args, resume_preempt=False):
                             lambda_value_step = lambda_value
                         loss += loss_context * lambda_value_step
 
-                # Measure how different the target encoder’s clip representations are from one another,
-                # but only compute this metric on steps that are being logged.
-                spread = feature_spread(h, valid) if log_step else (float("nan"), float("nan"))
+                    # Anti-collapse anchor on the visible tokens the online encoder saw.
+                    loss_anchor, anchor_w_step = None, 0.0
+                    if anchor_encoder is not None:
+                        anchor_w_step = anchor_weight(
+                            epoch * ipe + itr, anchor_w0, anchor_w1, freeze_encoder_iters, ipe * num_epochs
+                        )
+                        if anchor_w_step > 0:
+                            with torch.no_grad():
+                                a = anchor_encoder(clips, masks_enc, gram_mode=False, training_mode=True)
+                            v_enc = [apply_masks(vi, mi, concat=False) for vi, mi in zip(valid, masks_enc)]
+                            loss_anchor = anchor_loss(z_enc, a, embed_dim_encoder, valid=v_enc, proj=anchor_proj)
+                            loss += loss_anchor * anchor_w_step
+
+                # Measure how different the target encoder’s clip representations are from one another
+                # (last output level = final encoder layer, as the probe), only on logged steps.
+                spread_step = log_step or (collapse_log_freq > 0 and itr % collapse_log_freq == 0)
+                h_last = [hi[:, :, -embed_dim_encoder:] for hi in h]
+                spread = feature_spread(h_last, valid) if spread_step else (float("nan"), float("nan"))
+                # Extra diagnostics (`diagnostics` section): per-level losses and features, deepest level apart.
+                extra = {}
+                if log_step and extended_diagnostics:
+                    extra = teacher_student_diagnostics(
+                        z_pred, h, masks_pred, valid, embed_dim_encoder, loss_exp
+                    )
 
                 _raise_if_non_finite_loss(loss, device)
 
@@ -937,6 +1296,10 @@ def main(args, resume_preempt=False):
                     _grad_norm = grad_norm(encoder, predictor)
                     if clip_grad is not None:
                         clip_grads_with_norm_(trained_params, clip_grad, _grad_norm)
+                    if epoch * ipe + itr < freeze_encoder_iters:
+                        # AdamW skips parameters without a gradient: no update, no weight decay.
+                        for p in encoder.parameters():
+                            p.grad = None
                     if mixed_precision:
                         scaler.step(optimizer)
                         scaler.update()
@@ -956,6 +1319,8 @@ def main(args, resume_preempt=False):
                         params_q.append(param_q)
                     torch._foreach_mul_(params_k, m)
                     torch._foreach_add_(params_k, params_q, alpha=1 - m)
+                if log_step and extended_diagnostics:
+                    extra["student_teacher_rel_dist"] = relative_param_distance(params_q, params_k)
 
                 # For the logs: reading `loss` already synchronizes the step, so reading the others adds no extra wait.
                 return (
@@ -969,6 +1334,9 @@ def main(args, resume_preempt=False):
                     float("nan") if _grad_norm is None else float(_grad_norm),
                     m,
                     spread,
+                    extra,
+                    float("nan") if loss_anchor is None else float(loss_anchor.detach()),
+                    anchor_w_step,
                 )
 
             (
@@ -982,7 +1350,21 @@ def main(args, resume_preempt=False):
                 _grad_norm,
                 _ema_m,
                 (clip_cosine, effective_rank),
+                extra,
+                loss_anchor,
+                anchor_w_step,
             ), gpu_etime_ms = gpu_timer(train_step)
+            if collapse_log_freq > 0 and itr % collapse_log_freq == 0:
+                # Same step on every rank, so the reduction is safe. Per-GPU batch metrics, averaged.
+                (c_cos, _), (c_rank, _) = global_sample_weighted_means(
+                    [clip_cosine, effective_rank], [1, 1], device=device
+                )
+                logger.info(
+                    "[collapse] step %d clip_cosine %.4f effective_rank %.2f (per-GPU batch of %d clips, "
+                    "teacher last level) anchor %.4f x %.3f ema %.6f lambda %.3f"
+                    % (epoch * ipe + itr, c_cos, c_rank, batch_size, loss_anchor, anchor_w_step, _ema_m,
+                       lambda_value_step)
+                )
             if not np.isnan(_grad_norm):        # `NaN` when the step was skipped
                 grad_norm_max = _grad_norm if np.isnan(grad_norm_max) else max(grad_norm_max, _grad_norm)
                 clipped_steps += int(clip_grad is not None and _grad_norm > clip_grad)
@@ -1008,24 +1390,68 @@ def main(args, resume_preempt=False):
             # Losses and data fractions are averages over all ranks; the gradient norm is already the
             # same on every rank by DDP.
             if log_step:
-                (
-                    (global_loss, _),
-                    (global_loss_avg, _),
-                    (global_loss_pred, _),
-                    (global_loss_context, _),
-                    (global_valid, _),
-                    (global_padded, _),
-                    (global_clip_cosine, _),
-                    (global_effective_rank, _),
-                ) = global_sample_weighted_means(
+                # Extra diagnostics (`diagnostics` section) join the same collective; every rank
+                # builds the same keys in the same order.
+                extra_names = sorted(extra)
+                reduced = global_sample_weighted_means(
                     [loss, loss_meter.avg, loss_pred, loss_context, valid_meter.val, padded_meter.val,
-                     clip_cosine, effective_rank],
-                    [1, loss_meter.count, 1, 1, 1, 1, 1, 1],
+                     unique_meter.val, recycled_meter.val, junction_meter.val, clip_cosine, effective_rank]
+                    + [extra[k] for k in extra_names],
+                    [1, loss_meter.count, 1, 1, 1, 1, 1, 1, 1, 1, 1] + [1] * len(extra_names),
                     device=device,
                 )
+                (
+                    global_loss,
+                    global_loss_avg,
+                    global_loss_pred,
+                    global_loss_context,
+                    global_valid,
+                    global_padded,
+                    global_unique,
+                    global_recycled,
+                    global_junctions,
+                    global_clip_cosine,
+                    global_effective_rank,
+                ) = [value for value, _ in reduced[:11]]
+                global_extra = {k: value for k, (value, _) in zip(extra_names, reduced[11:])}
+                global_step = epoch * ipe + itr
+                if collapse_guard is not None:
+                    # Judged on the deepest level only: with 4 distilled levels the shallow ones are
+                    # generic and alike across clips, and the deepest level is what 1-level runs
+                    # (and the published thresholds) measure.
+                    stop_reason = collapse_guard.update(
+                        global_step, global_extra["clip_cosine_last"], global_extra["effective_rank_last"]
+                    )
+                    warning = collapse_guard.pop_warning()
+                    if warning is not None:
+                        logger.warning(f"Collapse warning: {warning}")
+                        send_alert(wandb_run, "Representation collapse warning", warning, level="WARN")
+                    global_extra["collapse_bad_checks"] = collapse_guard.bad_checks
+                if diag_logger is not None:
+                    row = {
+                        "loss": global_loss, "loss_pred": global_loss_pred, "loss_context": global_loss_context,
+                        "lambda_context": lambda_value_step, "lr": _new_lr, "wd": _new_wd,
+                        "grad_norm": _grad_norm, "grad_norm_max": grad_norm_max, "ema_momentum": _ema_m,
+                        "clip_cosine": global_clip_cosine, "effective_rank": global_effective_rank,
+                        "valid_token_frac": global_valid, "padded_frame_frac": global_padded,
+                        **global_extra,
+                    }
+                    diag_logger.log(
+                        epoch + 1, itr, global_step,
+                        *[float(row.get(name, float("nan"))) for name in DIAGNOSTIC_COLUMNS],
+                    )
+                wandb_extra = {}
+                for k, v in global_extra.items():
+                    if k.startswith("loss_pred_level"):
+                        wandb_extra[f"train/{k}"] = v
+                    elif k in ("student_teacher_rel_dist", "collapse_bad_checks"):
+                        wandb_extra[f"optimization/{k}" if k.startswith("student") else f"diagnostics/{k}"] = v
+                    else:
+                        wandb_extra[f"features/{k}"] = v
                 log_scalars(
                     wandb_run,
                     {
+                        **wandb_extra,
                         "train/loss": global_loss,  # this step: prediction + weighted context loss.
                         "train/loss_avg": global_loss_avg,  # running mean over the epoch so far.
                         "train/loss_pred": global_loss_pred,
@@ -1043,6 +1469,10 @@ def main(args, resume_preempt=False):
                         "features/effective_rank": global_effective_rank,  # falling: fewer directions in use.
                         "data/valid_token_frac": global_valid,  # tokens counted in the loss.
                         "data/batch_padded_frame_frac": global_padded,  # black padding frames.
+                        # Per `clip_indices`; not `data/unique_frame_frac`, the pixel check of uploaded clips.
+                        "data/unique_source_frame_frac": global_unique,  # distinct source frames.
+                        "data/recycled_frame_frac": global_recycled,  # repeats of earlier frames (loop).
+                        "data/loop_junctions_per_clip": global_junctions,  # wraps to the clip's start.
                         "time/iter_ms": iter_elapsed_time_ms,
                         "time/gpu_ms": gpu_etime_ms,
                         "time/data_ms": data_elapsed_time_ms,
@@ -1072,9 +1502,12 @@ def main(args, resume_preempt=False):
                 ):
                     logger.info(
                         "[%d, %5d] loss: %.3f "
+                        "[pred: %.4f ctx: %.4f lambda: %.2f] "
                         "masks: %s "
                         "[wd: %.2e] [lr: %.2e] "
                         "[valid: %.2f] "
+                        "[frames unique/recycled/black: %.2f/%.2f/%.2f] "
+                        "[junctions: %.2f] "
                         "[mem: %.2e] "
                         "[iter: %.1f ms] "
                         "[gpu: %.1f ms] "
@@ -1083,6 +1516,9 @@ def main(args, resume_preempt=False):
                             epoch + 1,
                             itr,
                             loss_meter.avg,
+                            loss_pred,
+                            loss_context,
+                            lambda_value_step,
                             "["
                             + ", ".join(
                                 [
@@ -1094,6 +1530,10 @@ def main(args, resume_preempt=False):
                             _new_wd,
                             _new_lr,
                             valid_meter.avg,
+                            unique_meter.avg,
+                            recycled_meter.avg,
+                            padded_meter.avg,
+                            junction_meter.avg,
                             torch.cuda.max_memory_allocated() / 1024.0**2,
                             iter_time_meter.avg,
                             gpu_time_meter.avg,
@@ -1102,12 +1542,46 @@ def main(args, resume_preempt=False):
                     )
 
             log_stats()
+            # Every rank judged the same all-rank means, so all of them stop at this step.
+            if stop_reason is not None:
+                break
+            if monitor is not None:
+                updates = epoch * ipe + itr + 1
+                if monitor.due(updates, last=(epoch == num_epochs - 1 and itr == ipe - 1)):
+                    run_monitor(updates)
+
+        if stop_reason is not None:
+            # Keep `latest.pth.tar` as it was (the last whole epoch, the restart point for a new
+            # attempt) and save the collapsed state beside it for inspection.
+            stop_info = {
+                "reason": stop_reason,
+                "step": epoch * ipe + itr,
+                "epoch": epoch + 1,
+                "itr": itr,
+                "thresholds": collapse_guard.thresholds(),
+                "checkpoint": COLLAPSE_STOP_CHECKPOINT,
+                "last_epoch_checkpoint": latest_file,
+            }
+            logger.error(f"Stopping: {stop_reason}")
+            save_checkpoint(epoch, os.path.join(folder, COLLAPSE_STOP_CHECKPOINT),
+                            extra={"itr": itr, "collapse_stop": stop_info})
+            if rank == 0:
+                _write_json_atomically(stop_info, collapse_stop_path)
+            log_scalars(wandb_run, {"diagnostics/collapse_stop": 1}, step=epoch * ipe + itr)
+            send_alert(wandb_run, "Run stopped: representation collapse", stop_reason, level="ERROR")
+            if wandb_run is not None:
+                try:
+                    wandb_run.summary["collapse_stop_reason"] = stop_reason
+                except Exception as e:
+                    logger.warning(f"Failed to record the stop reason in wandb: {e}")
+            finish_wandb(wandb_run)
+            return
 
         # -- Save Checkpoint
         logger.info("avg. loss %.3f" % loss_meter.avg)
         if (epoch + 1) % CHECKPOINT_FREQ == 0 or epoch == (num_epochs - 1):
             save_checkpoint(epoch + 1, latest_path)
-            if save_every_freq > 0 and (epoch + 1) % save_every_freq == 0:
+            if (save_every_freq > 0 and (epoch + 1) % save_every_freq == 0) or (epoch + 1) in save_at_epochs:
                 # Named after the epoch count stored inside; upstream used the 0-based index.
                 save_every_file = f"e{epoch + 1}.pth.tar"
                 save_every_path = os.path.join(folder, save_every_file)

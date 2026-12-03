@@ -15,7 +15,7 @@ from sklearn.utils import compute_class_weight
 from dataset import EchoNetDynamicDataset
 from ddp_utils import is_main_process, setup_for_distributed
 from models import FrameTransformer, MultiTaskModel
-from utils import Task, set_seed, worker_init_fn, val_worker_init_fn, train_echonetdynamic, validate_echonetdynamic, evaluate_echonetdynamic
+from utils import Task, load_tasks, set_seed, worker_init_fn, val_worker_init_fn, train_echonetdynamic, validate_echonetdynamic, evaluate_echonetdynamic
 
 def init_distributed():
     dist_url = 'env://'  # default
@@ -92,8 +92,7 @@ def main(args):
     print('Preparing multi-task labels...')
     data_df = pd.read_csv(os.path.join(args.data_dir, 'FileList.csv'))
 
-    tasks = np.load(os.path.join(args.data_dir, '..', '010624_multiview_preprocessed', '041824_tasks.npy'), allow_pickle=True)
-    tasks = [t for t in tasks if t.task_name == 'EF']
+    tasks = [t for t in load_tasks() if t.task_name == 'EF']
 
     # Create datasets
     train_dataset     = EchoNetDynamicDataset(data_dir=args.data_dir, data_df=data_df, tasks=tasks, split='train', clip_len=args.clip_len, sampling_rate=args.sampling_rate, num_clips=args.num_clips, augment=args.augment, normalization=args.normalization)
@@ -152,7 +151,7 @@ def main(args):
     if args.model_dir_path != '':
         chkpts = [f for f in os.listdir(args.model_dir_path) if f.endswith('.pt')]
         idx = np.argmax([int(f.split('.')[0].split('-')[-1]) for f in chkpts])
-        chkpt = torch.load(os.path.join(args.model_dir_path, chkpts[idx]), map_location='cpu')
+        chkpt = torch.load(os.path.join(args.model_dir_path, chkpts[idx]), map_location='cpu', weights_only=True)
 
         msg = model.load_state_dict(chkpt['weights'], strict=False)
         print(f'Loading best weights...')
@@ -162,7 +161,7 @@ def main(args):
     if args.resume:
         chkpts = [f for f in os.listdir(model_dir) if f.endswith('.pt')]
         idx = np.argmax([int(f.split('.')[0].split('-')[-1]) for f in chkpts])
-        chkpt = torch.load(os.path.join(model_dir, chkpts[idx]), map_location='cpu')
+        chkpt = torch.load(os.path.join(model_dir, chkpts[idx]), map_location='cpu', weights_only=True)
 
         msg = model.load_state_dict(chkpt['weights'], strict=False)
         print(f'Loading best weights...')

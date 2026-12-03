@@ -263,7 +263,7 @@ def check(cfg, checkpoint_path, expected_sha256=None, forward=False):
     report["parameters"] = {"encoder": count_parameters(encoder), "predictor": count_parameters(predictor)}
 
     # Load the checkpoint; a checkpoint saved from GPU training can still be inspected without a GPU.
-    checkpoint = robust_checkpoint_loader(checkpoint_path, map_location=torch.device("cpu"))
+    checkpoint = robust_checkpoint_loader(checkpoint_path, map_location=torch.device("cpu"), weights_only=True)
     # Inspect the top-level checkpoint entries.
     report["entries"] = sorted(checkpoint)
     # Report training state.

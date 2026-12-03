@@ -1,0 +1,43 @@
+# configs/eval/vitb16/radar_token_cache-loop-square.yaml
+#
+# Example: RADAR token cache settings (configs/radar/token_cache_vitb.yaml) for an encoder pretrained with
+# `data.temporal_padding: cycle` and `data_aug.square: resize` (configs/train_2_1/vitb16/pretrain-v2-*.yaml), for
+# evals/radar_frozen/build_token_cache.py. The two keys under `data` read every clip as that encoder saw it; the
+# cache's meta.json records them (`provenance.data`), RADAR training fingerprints the meta, and the zero-shot
+# evaluation and the validation monitor refuse a cache read with other values than the training cache. Left out,
+# they are `black` and null, as every existing cache (whose meta has no such keys and reads as those defaults).
+# The Doppler still cache (build_still_cache.py) does not read them: stills are cropped to a square by their own
+# preprocessing and repeated over frames. Pass the encoder file with --checkpoint.
+
+encoder:
+  checkpoint: /your_folder/encoder.pt
+  module_name: evals.video_classification_frozen.modelcustom.vjepa_2_1_encoder
+  pretrain_kwargs:
+    encoder:
+      model_name: vit_base
+      checkpoint_key: target_encoder
+      patch_size: 16
+      tubelet_size: 2
+      uniform_power: true
+      use_rope: true
+      use_sdpa: true
+      img_temporal_dim_size: 1
+      interpolate_rope: true
+      modality_embedding: true
+      n_output_distillation: 1
+  wrapper_kwargs:
+    max_frames: 128
+
+data:
+  frames_per_clip: 16
+  frame_step: 2
+  resolution: 224
+  normalization: null      # ImageNet mean and std, as the probe
+  temporal_padding: cycle   # black (default), loop or cycle.
+  square: resize           # null (default), pad or resize.
+
+cache:
+  token_grid: [8, 14, 14]  # 16 frames / tubelet 2, 224 / patch 16: 1,568 tokens per clip
+  embed_dim: 768
+  dtype: float16
+  use_bfloat16: true

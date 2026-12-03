@@ -1,0 +1,197 @@
+# configs/train_2_1/vitb16/cooldown-v2-scratch-od4-16f-8fps-lr2e-4-stills10-2gpu.yaml
+#
+# The v2 stills10 cooldown run used this layout: 2 GPUs x 128 clips per GPU (global batch 256).
+# Identical to cooldown-v2-scratch-od4-16f-8fps-lr2e-4-stills10.yaml (4 GPUs x 64) except
+# `tasks_per_node`, `data.batch_size` and `diagnostics.monitor.at_start: false`; same run folder
+# and W&B run name.
+#
+# Encoder retrain v2, COOLDOWN of pretrain-v2-scratch-od4-16f-8fps-lr2e-4-stills10-2gpu.yaml
+# (same data section: video clips + 10% stills).
+# Resumes its pretraining checkpoint (weights and optimizer) and decays the LR linearly from
+# 2.0e-4 to 1e-6 over 15 x 400 = 6,000 steps, with a fixed context-loss weight and no distance
+# weighting, as the production and upstream cooldowns. Clip length is unchanged.
+
+app: vjepa_2_1
+nodes: 1
+tasks_per_node: 2          # GPUs.
+cpus_per_task: 32
+mem_per_gpu: 44G
+folder: /your_folder/cooldown/v2-scratch-od4-16f-8fps-lr2e-4-stills10
+
+data:
+  # Frozen held-out patient list; the trainer refuses to start if the manifest overlaps it.
+  exclusion_list: /your_exclusion/exclusion_patients.csv
+  dataset_type: VideoDataset
+  # The video manifest, then the stills manifest (data/retrain_stills.py build; `snippet` writes these keys).
+  # With `datasets_weights` the loader draws samples with replacement (DistributedWeightedSampler): 90% video
+  # clips, 10% stills. For view-balanced sampling, take the keys from `retrain_stills.py snippet --video-snippet`.
+  datasets:
+  - /your_manifests/train.csv
+  - /your_stills/stills.csv
+  datasets_weights:
+  - 0.9
+  - 0.1
+  batch_size: 128          # per GPU (2 x 128 = 256, as 4 x 64).
+  crop_size: 224
+  patch_size: 16
+  dataset_fpcs:            # a still is read as one frame repeated to the clip length: a static 16-frame clip.
+  - 16
+  - 16
+  # Checked at start (src/datasets/utils/stills_check.py): `manifest` is one of `datasets`, its weight share
+  # equals `share`, the folder's MANIFEST.json and files are unchanged, every still has an allowed vendor, is
+  # not flagged by the OCR PHI samples, is in the train split, before 2025, and not of an excluded or monitor
+  # patient. Image rows in any other manifest are refused.
+  stills:
+    manifest: /your_stills/stills.csv
+    share: 0.1              # a guess (about the stills' natural share of the samples); to confirm.
+    vendors:                # passed the per-vendor stills PHI OCR check; must equal the manifest's allow-list.
+    - your_passed_vendors   # one entry per passed vendor of the private policy ($ECHOJEPA_STILLS_VENDOR_POLICY).
+  fps: 8
+  tubelet_size: 2
+  num_workers: 16
+  persistent_workers: true
+  in_order: false
+  pin_mem: true
+  # Short videos are played in a loop (real frames repeated at the same step), not padded with
+  # black frames. `loader_timeout` is not set: the trainer default (900 s) is the production value.
+  temporal_padding: cycle
+
+data_aug:
+  auto_augment: false
+  motion_shift: false
+  random_horizontal_flip: false
+  random_resize_aspect_ratio:
+  - 0.9
+  - 1.1
+  random_resize_scale:
+  - 0.5
+  - 1.0
+  reprob: 0.0
+  square: resize            # frames resized to a square, then cropped (published EchoJEPA preprocessing).
+  # Probes and token caches of this encoder must use the same square: resize and temporal_padding: cycle.
+
+loss:
+  loss_exp: 1.0
+  predict_all: true
+  shift_by_n: 0
+  weight_distance_loss: false
+  offset_context_loss: false
+
+mask:
+- aspect_ratio:
+  - 0.75
+  - 1.5
+  full_complement: false
+  max_keep: null
+  max_temporal_keep: 1.0
+  num_blocks: 8
+  spatial_scale:
+  - 0.15
+  - 0.15
+  temporal_scale:
+  - 1.0
+  - 1.0
+- aspect_ratio:
+  - 0.75
+  - 1.5
+  full_complement: false
+  max_keep: null
+  max_temporal_keep: 1.0
+  num_blocks: 2
+  spatial_scale:
+  - 0.7
+  - 0.7
+  temporal_scale:
+  - 1.0
+  - 1.0
+
+meta:
+  # Private W&B: replace both placeholders; the trainer refuses to start with them.
+  wandb_project: your_private_wandb_project
+  wandb_entity: your_wandb_entity
+  wandb_run_name: cooldown-v2-scratch-od4-16f-8fps-lr2e-4-stills10
+  num_log_videos: 0         # no input clips are uploaded.
+  dtype: bfloat16
+  eval_freq: 100
+  load_checkpoint: true     # resume from `latest.pth.tar` when present.
+  read_checkpoint: null
+  init_checkpoint: null
+  save_every_freq: 5        # e<N>.pth.tar every 5 epochs = 2,000 steps (1.65 GB each).
+  seed: 239
+  use_sdpa: true
+
+diagnostics:
+  local_log: true           # diagnostics.csv in the run folder.
+  run_record: true          # run_record.jsonl in the run folder, one line per (re)start.
+  collapse_guard:           # judged on the deepest distilled level; see CollapseGuard.
+    enabled: true
+    # A cooldown starts from a healthy checkpoint.
+    start_step: 0
+    max_clip_cosine: 0.9    # mean cosine between different clips.
+    min_effective_rank: 16.0  # of at most 127 at 128 clips per GPU; kept at the 64-per-GPU value.
+    min_rank_frac_of_peak: 0.5  # a fall below half of the running peak.
+    patience: 50            # consecutive checks, one every 10 steps: 500 steps.
+    warn_after: 10          # W&B alert (WARN) after 100 steps of bad checks; ERROR alert at the stop.
+  # Feature monitor (app/vjepa_2_1/monitor.py). Every `every_steps` updates the teacher encodes one
+  # fixed clip set as the frozen probes see it (eval mode, centre crop, last layer) and logs monitor/*
+  # to W&B and monitor.csv: RankMe, alpha-ReQ, eigenvalue shares, mean cosine, uniformity, LiDAR
+  # (student, masked views), token rank, drift from the previous evaluation, and with `labels` a kNN and
+  # ridge EF / view probe. A TREND MONITOR on training-split patients, never a reported result: the
+  # decision stays with the frozen attentive probe on saved checkpoints. Decoding dominates the time
+  # of an evaluation. `enabled: false` turns it off.
+  monitor:
+    enabled: true
+    clips: /your_monitor/monitor_clips.csv     # `<path> <label>` lines as the training manifest; ~4,096 clips.
+    labels: /your_monitor/monitor_labels.csv   # CSV path,split(fit|score),ef,view[,patient_id]; null: no probe.
+    every_steps: 1000         # every second evaluation matches an e<N>.pth.tar checkpoint (every 2,000).
+    at_start: false           # no evaluation before the first update: the starting point is the
+                              # pretraining checkpoint, already measured at the end of pretraining.
+    batch_size: 32            # clips per GPU.
+    num_workers: 4
+    lidar_clips: 1024         # LiDAR on the first 1,024 clips x 8 masked views (0: off).
+    lidar_views: 8
+    token_rank_clips: 256     # token effective rank on the first 256 clips (0: off).
+    knn_k: 20
+    plateau:                  # a notice (monitor/plateau = 1, one W&B alert), never a stop.
+      metrics: [rankme, probe/ef_ridge_mae]
+      window: 5               # evaluations, i.e. 5,000 updates.
+      min_rel_improvement: 0.01
+
+model:
+  model_name: vit_base
+  pred_depth: 12
+  pred_embed_dim: 384
+  pred_num_heads: 12
+  n_output_distillation: 4
+  has_cls_first: false
+  img_temporal_dim_size: 1
+  interpolate_rope: true
+  modality_embedding: true
+  n_registers: 0
+  n_registers_predictor: 0
+  normalize_predictor: false
+  uniform_power: true
+  use_activation_checkpointing: true
+  use_mask_tokens: true
+  use_rope: true
+  zero_init_mask_tokens: true
+  lambda_value_vid: 0.5
+  lambda_progressive: false
+
+optimization:
+  is_anneal: true
+  resume_anneal: true       # a restarted cooldown resumes its own `latest.pth.tar`.
+  anneal_ckpt: /your_folder/pretrain/v2-scratch-od4-16f-8fps-lr2e-4-stills10/latest.pth.tar
+  ipe: 400
+  ipe_scale: 1.0            # decay reaches `final_lr` at the last step.
+  ema:
+  - 0.99925
+  - 0.99925
+  weight_decay: 0.04
+  final_weight_decay: 0.04
+  clip_grad: null
+  start_lr: 2.0e-4
+  lr: 2.0e-4             # the pretraining LR.
+  final_lr: 1.0e-6
+  warmup: 0
+  epochs: 15                # x ipe 400 = 6,000 steps.

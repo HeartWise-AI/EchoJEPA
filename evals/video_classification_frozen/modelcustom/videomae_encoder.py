@@ -10,6 +10,8 @@ from collections import OrderedDict
 import torch
 import torch.nn as nn
 
+from src.utils.checkpoint_loader import load_weights
+
 # Suppress timm registry overwrite warnings
 warnings.filterwarnings("ignore", message="Overwriting .* in registry")
 warnings.filterwarnings("ignore", category=FutureWarning, module="timm")
@@ -308,7 +310,8 @@ def init_module(
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint}")
     
     logger.info(f"Loading checkpoint: {checkpoint}")
-    ckpt = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    # Weights only: a checkpoint holding pickled code is refused, not run.
+    ckpt = load_weights(checkpoint)
     
     # Handle different checkpoint formats
     if "model" in ckpt:
