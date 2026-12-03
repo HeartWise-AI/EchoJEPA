@@ -134,11 +134,13 @@ class TestTwoBatches(unittest.TestCase):
             bad = "/clips/62.mp4"                            # the clip the synthetic cache lists as unreadable
             cfg["readable_check"] = "decode"
             cfg["paths"]["token_cache"] = None
+            data = {"preprocessing": "full_squash_aa", "frame_read": "echoprime", "resolution": 32}
+            cfg["arm_b"] = {"data": data}
             dump(cfg, path)
             calls = []
 
             def fake(ids, data_cfg, workers):
-                calls.append((len(list(ids)), workers))
+                calls.append((list(ids), data_cfg, workers))
                 return [bad]
             with mock.patch.object(mvit, "unreadable_clips", fake):
                 with contextlib.redirect_stdout(io.StringIO()), \
@@ -149,7 +151,8 @@ class TestTwoBatches(unittest.TestCase):
                 cfg["pseudo"]["enabled"] = False
                 dump(cfg, path)
                 prepare.main(["folds", "--config", path, "--workers", "3"])
-            self.assertEqual(calls[-1], (61, 3))
+            usable = [f"/clips/{i}.mp4" for i in range(60)] + [bad]       # every usable label, the bad one included
+            self.assertEqual(calls, [(usable, data, 3)])
             runs = os.path.dirname(cfg["paths"]["folds"])
             self.assertEqual(list(pd.read_csv(os.path.join(runs, "unreadable.csv")).clip_id), [bad])
             drops = dict(pd.read_csv(os.path.join(runs, "label_drops.csv")).itertuples(index=False))
@@ -158,6 +161,42 @@ class TestTwoBatches(unittest.TestCase):
             pseudo = pd.read_csv(cfg["paths"]["pseudo_labels"])
             self.assertEqual((len(pseudo), list(pseudo.columns)), (0, prepare.PSEUDO_COLUMNS))
             self.assertEqual(json.load(open(os.path.join(runs, "folds.json")))["readable_check"], "decode")
+
+    def test_a_failed_folds_run_can_be_run_again(self):
+        """folds.csv freezes the snapshot, so it is written last: a run that stops before it leaves none."""
+        with tempfile.TemporaryDirectory() as root:
+            cfg, path, _ = two_batches(root)
+
+            def broken(*args, **kwargs):
+                raise OSError("label export unreadable")
+            with mock.patch.object(prepare.vl, "file_sha256", broken), \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(OSError, "unreadable"):
+                prepare.main(["folds", "--config", path])
+            runs = os.path.dirname(cfg["paths"]["folds"])
+            self.assertTrue(os.path.exists(os.path.join(runs, "label_drops.csv")))   # the run got that far
+            self.assertFalse(os.path.exists(cfg["paths"]["folds"]))
+            with contextlib.redirect_stdout(io.StringIO()):
+                prepare.main(["folds", "--config", path])
+            self.assertEqual(len(pd.read_csv(cfg["paths"]["folds"])), 60)
+            self.assertEqual(json.load(open(os.path.join(runs, "folds.json")))["usable"], 60)
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(FileExistsError, "frozen"):
+                prepare.main(["folds", "--config", path])
+
+    def test_check_lists_blocked_classes_apart(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg, path, _ = two_batches(root)
+            dump(dict(cfg, classes=S5, label_merge=S5_MERGE, blocked_classes=BLOCKED), path)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                prepare.main(["check", "--config", path])
+            lines = out.getvalue().splitlines()
+            below = [x for x in lines if x.startswith("below the minimum support:")]
+            self.assertEqual(len(below), 1)
+            self.assertIn("'SUBCOSTAL_IVC'", below[0])                  # an unblocked class without labels
+            for c in BLOCKED:
+                self.assertNotIn(f"'{c}'", below[0])
+            self.assertIn("blocked (labels scored as the parent, not scored themselves): ['PLAX_ZOOM_MV', "
+                          "'AORTA_ASC']", lines)
 
     def test_unreadable_clips_decodes_with_the_arm_input(self):
         with tempfile.TemporaryDirectory() as root:
@@ -170,36 +209,43 @@ class TestTwoBatches(unittest.TestCase):
                 self.assertEqual(mvit.unreadable_clips(ok + [missing, ok[0]], data, workers=0), [missing])
 
 
+def pool_run(root):
+    """The archive tables (videos, master probabilities, splits, class mapping) and two picked lists under `root`;
+    (config without pseudo-labels, its path, the master table)."""
+    rng = np.random.default_rng(0)
+    rows = [{"patient_id": f"{1000 + i}", "study_id": f"s{i}", "split": "train",
+             "view": ("A4C", "PSAX", "OTHER")[i % 3], "video_path": f"/mp4/{i}.mp4",
+             "dicom_path": f"/dcm/{i}.dcm", "acq_category": "bmode", "acq_confidence": "header",
+             "acq_vendor_validated": True, "n_frames": 30} for i in range(12)]
+    videos = pd.DataFrame(rows)
+    videos.to_parquet(os.path.join(root, "videos.parquet"))
+    master = pd.DataFrame(rng.dirichlet(np.ones(len(vc.OLD_CLASSES)), len(videos)),
+                          columns=list(vc.OLD_CLASSES)).astype("float32")
+    master.insert(0, "dcm_path", videos.dicom_path)
+    master.to_parquet(os.path.join(root, "master.parquet"))
+    picked = videos.assign(global_key=[f"k{i}" for i in range(12)])
+    lists = [os.path.join(root, "p1.csv"), os.path.join(root, "p2.csv")]
+    picked.head(4).to_csv(lists[0], index=False)
+    picked.iloc[4:6].to_csv(lists[1], index=False)
+    videos[["patient_id", "split"]].to_csv(os.path.join(root, "splits.csv"), index=False)
+    with open(os.path.join(root, "mapping.json"), "w") as f:
+        json.dump({str(i): c for i, c in enumerate(vc.OLD_CLASSES)}, f)
+    cfg = {"paths": {"inputs": os.path.join(root, "inputs"),
+                     "class_mapping": os.path.join(root, "mapping.json"),
+                     "pool": lists, "patient_splits": os.path.join(root, "splits.csv"),
+                     "videos": os.path.join(root, "videos.parquet"),
+                     "master": os.path.join(root, "master.parquet")},
+           "pseudo": {"enabled": False, "threshold": 0.9, "per_class": 100, "exclude_classes": []}}
+    path = os.path.join(root, "config.yaml")
+    dump(cfg, path)
+    return cfg, path, master
+
+
 class TestPoolStageTwoBatches(unittest.TestCase):
 
     def test_pool_without_pseudo_labels(self):
-        rng = np.random.default_rng(0)
         with tempfile.TemporaryDirectory() as root:
-            rows = [{"patient_id": f"{1000 + i}", "study_id": f"s{i}", "split": "train",
-                     "view": ("A4C", "PSAX", "OTHER")[i % 3], "video_path": f"/mp4/{i}.mp4",
-                     "dicom_path": f"/dcm/{i}.dcm", "acq_category": "bmode", "acq_confidence": "header",
-                     "acq_vendor_validated": True, "n_frames": 30} for i in range(12)]
-            videos = pd.DataFrame(rows)
-            videos.to_parquet(os.path.join(root, "videos.parquet"))
-            master = pd.DataFrame(rng.dirichlet(np.ones(len(vc.OLD_CLASSES)), len(videos)),
-                                  columns=list(vc.OLD_CLASSES)).astype("float32")
-            master.insert(0, "dcm_path", videos.dicom_path)
-            master.to_parquet(os.path.join(root, "master.parquet"))
-            picked = videos.assign(global_key=[f"k{i}" for i in range(12)])
-            lists = [os.path.join(root, "p1.csv"), os.path.join(root, "p2.csv")]
-            picked.head(4).to_csv(lists[0], index=False)
-            picked.iloc[4:6].to_csv(lists[1], index=False)
-            videos[["patient_id", "split"]].to_csv(os.path.join(root, "splits.csv"), index=False)
-            with open(os.path.join(root, "mapping.json"), "w") as f:
-                json.dump({str(i): c for i, c in enumerate(vc.OLD_CLASSES)}, f)
-            cfg = {"paths": {"inputs": os.path.join(root, "inputs"),
-                             "class_mapping": os.path.join(root, "mapping.json"),
-                             "pool": lists, "patient_splits": os.path.join(root, "splits.csv"),
-                             "videos": os.path.join(root, "videos.parquet"),
-                             "master": os.path.join(root, "master.parquet")},
-                   "pseudo": {"enabled": False, "threshold": 0.9, "per_class": 100, "exclude_classes": []}}
-            path = os.path.join(root, "config.yaml")
-            dump(cfg, path)
+            cfg, path, master = pool_run(root)
             with contextlib.redirect_stdout(io.StringIO()):
                 prepare.main(["pool", "--config", path])
             inputs = cfg["paths"]["inputs"]
@@ -212,6 +258,54 @@ class TestPoolStageTwoBatches(unittest.TestCase):
             self.assertEqual(len(pd.read_csv(os.path.join(inputs, "cache_clips.csv"))), 6)
             summary = json.load(open(os.path.join(inputs, "pool.json")))
             self.assertEqual(summary["pool_per_batch"], {"1": 4, "2": 2})
+
+    def test_a_failed_pool_never_mixes_two_generations(self):
+        """A failure while computing leaves the previous outputs as they were; a failure while writing leaves the
+        later ones missing, not the previous run's."""
+        with tempfile.TemporaryDirectory() as root:
+            cfg, path, _ = pool_run(root)
+            inputs = cfg["paths"]["inputs"]
+            with contextlib.redirect_stdout(io.StringIO()):
+                prepare.main(["pool", "--config", path])
+            before = {n: open(os.path.join(inputs, n), "rb").read() for n in prepare.POOL_OUTPUTS}
+            lists = cfg["paths"]["pool"]
+            pd.read_csv(lists[1], dtype=str).head(1).to_csv(lists[1], index=False)    # a new pool: 5 clips
+
+            def broken(*args, **kwargs):
+                raise OSError("master metadata unreadable")
+            with mock.patch.object(prepare, "read_master_probs", broken), \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(OSError, "unreadable"):
+                prepare.main(["pool", "--config", path])
+            self.assertEqual({n: open(os.path.join(inputs, n), "rb").read() for n in prepare.POOL_OUTPUTS}, before)
+
+            to_csv, written = pd.DataFrame.to_csv, []
+
+            def first_only(frame, target, *args, **kwargs):
+                if written:
+                    raise OSError("disk full")
+                written.append(target)
+                return to_csv(frame, target, *args, **kwargs)
+            with mock.patch.object(pd.DataFrame, "to_csv", first_only), \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(OSError, "disk full"):
+                prepare.main(["pool", "--config", path])
+            self.assertEqual(written, [os.path.join(inputs, "pool_clips.csv")])
+            self.assertEqual(len(pd.read_csv(written[0])), 5)                         # the new pool
+            self.assertEqual(sorted(os.listdir(inputs)), ["archive_counts.json", "pool_clips.csv"])
+
+    def test_blocked_classes_do_not_split_an_old_class_for_pseudo_labels(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg, path, _ = pool_run(root)
+            cfg.update(classes=S5, label_merge=S5_MERGE)
+            cfg["pseudo"]["enabled"] = True
+            mappings = []
+            for blocked in ([], BLOCKED):
+                dump(dict(cfg, blocked_classes=blocked), path)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    prepare.main(["pool", "--config", path])
+                mappings.append(json.load(open(os.path.join(cfg["paths"]["inputs"], "pool.json")))
+                                ["pseudo_label_classes"])
+            self.assertNotIn("PLAX", mappings[0])                     # PLAX and AORTA_ASC both descend from PLAX
+            self.assertEqual(mappings[1], dict(mappings[0], PLAX="PLAX"))   # AORTA_ASC blocked: its labels are PLAX
 
 
 # Old-vs-new: (pool view = old prediction, human label, prefill, raw answer, batch, new prediction).
@@ -306,10 +400,34 @@ class TestOldVsNew(unittest.TestCase):
             text = open(os.path.join(out, "old_vs_new.md")).read()
             self.assertIn("Anchoring", text)
             self.assertIn("Sampling", text)
-            for name in os.listdir(out):                    # aggregates only: no clip path or patient
+            export = pd.read_csv(cfg["paths"]["labels"], dtype=str, keep_default_na=False)
+            folds = pd.read_csv(cfg["paths"]["folds"], dtype=str)
+            self.assertEqual(sorted(set(export.patient_id)), [f"p{i}" for i in range(len(CLIPS) + 2)])
+            names = os.listdir(out)
+            self.assertEqual(len(names), 7)
+            for name in names:                              # aggregates only: no clip path, patient or key
                 body = open(os.path.join(out, name)).read()
-                self.assertNotIn("/v/", body)
-                self.assertNotIn("p3", body)
+                for clip in folds.clip_id:
+                    self.assertNotIn(clip, body)
+                for value in set(export.patient_id) | set(export.global_key):
+                    self.assertNotRegex(body, rf"\b{value}\b", f"{value} in {name}")
+
+    def test_refuses_a_patient_with_two_clips(self):
+        """Every interval resamples clips as patients: a patient listed twice stops the comparison."""
+        with tempfile.TemporaryDirectory() as root:
+            cfg, path = comparison_run(root)
+            folds = pd.read_csv(cfg["paths"]["folds"], dtype=str)
+            folds.loc[5, "patient_id"] = "p0"                          # clip 5 is in fold 0, as p0's clip
+            folds.to_csv(cfg["paths"]["folds"], index=False)
+            with self.assertRaisesRegex(ValueError, "1 clips of the folds table belong to a patient"):
+                ovn.main(["--config", path, "--out", os.path.join(root, "cmp")])
+            folds.loc[5, "patient_id"] = "p5"
+            folds.to_csv(cfg["paths"]["folds"], index=False)
+            export = pd.read_csv(cfg["paths"]["labels"], dtype=str, keep_default_na=False)
+            export.loc[export.global_key == "k7", "patient_id"] = "p0"   # the unsure row, not in the folds
+            export.to_csv(cfg["paths"]["labels"], index=False)
+            with self.assertRaisesRegex(ValueError, "of the export's done rows belong to a patient"):
+                ovn.main(["--config", path, "--out", os.path.join(root, "cmp")])
 
     def test_refuses_an_incomplete_run(self):
         with tempfile.TemporaryDirectory() as root:
@@ -422,6 +540,27 @@ class TestBlockedClasses(unittest.TestCase):
                     ["PLAX", "AORTA_ASC"]):
             with self.assertRaises(ValueError):           # unknown; parent PSAX not a class; own parent; repeated;
                 vc.blocked_classes(dict(S5_BLOCKED, blocked_classes=bad))   # not a list; parent blocked too
+
+    def test_blocked_class_needs_a_target_of_its_own_old_class(self):
+        """A class named like an old class may have another old parent; blocking a class whose labels would train it
+        moves them to another old class and, when it was the old class's only output, leaves that one at 0."""
+        renamed = dict(S5, PSAX="OTHER")                                  # accepted as a class list
+        self.assertEqual(vc.from_config({"classes": renamed})[1]["PSAX"], "OTHER")
+        with self.assertRaisesRegex(ValueError, "same old class"):
+            vc.blocked_classes({"classes": renamed, "blocked_classes": ["PSAX_MID"]})
+        only = {c: p for c, p in renamed.items() if not c.startswith("PSAX_") or c == "PSAX_AV"}
+        only["PSAX_LEVEL"] = "PSAX"                                       # the old PSAX's only output
+        with self.assertRaisesRegex(ValueError, "same old class"):
+            vc.blocked_classes({"classes": only, "blocked_classes": ["PSAX_LEVEL"]})
+        names, parent = vc.from_config(S5_BLOCKED)
+        for o in vc.OLD_CLASSES:                                          # s5: every old class keeps an output
+            self.assertTrue([c for c in vc.children(o, names, parent) if c not in BLOCKED], o)
+
+    def test_pseudo_label_classes_skip_blocked(self):
+        names, parent = vc.from_config(S5_BLOCKED)
+        plain = vc.pseudo_label_classes(new=names, parent=parent)
+        self.assertNotIn("PLAX", plain)
+        self.assertEqual(vc.pseudo_label_classes(new=names, parent=parent, blocked=BLOCKED), dict(plain, PLAX="PLAX"))
 
     def test_gate_skips_blocked_and_warns_when_they_could_train(self):
         counts = dict({c: 10 for c in S5}, PLAX_ZOOM_MV=0, AORTA_ASC=0)
@@ -542,6 +681,9 @@ class TestBlockedClasses(unittest.TestCase):
             rates = pd.read_csv(os.path.join(root, "cmp", "rates.csv")).set_index(["subset", "quantity"])
             self.assertEqual(rates.loc[("all", "error, new classes")].new_count, 3)   # clip 6 right, as PLAX_ZOOM
             self.assertIn("**Blocked classes**", open(os.path.join(root, "cmp", "old_vs_new.md")).read())
+            precision = pd.read_csv(os.path.join(rep, "pseudo_label_precision.csv")).set_index("old_class")
+            self.assertEqual(precision.loc["PLAX", "pseudo_label"], "PLAX")     # AORTA_ASC blocked: PLAX unsplit
+            self.assertNotIn("PLAX_ZOOM", precision.index)                     # still split (PLAX_ZOOM_AV)
 
 
 class TestArchiveBlocked(TestArchive27):

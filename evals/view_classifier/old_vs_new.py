@@ -31,8 +31,10 @@ patient:
 - `old_x_new.csv`: old prediction (rows) x new prediction collapsed to the 20 classes (columns), all scored clips.
 - `old_vs_new.md`: the headline tables and the caveats.
 
-Bootstrap: percentile, `report.bootstrap` resamples of the clips (one clip per patient), seed `report.seed`, as
-`metrics.summary` and `compare_runs` do.
+Bootstrap: percentile, `report.bootstrap` resamples of the clips, seed `report.seed`, as `metrics.summary` and
+`compare_runs` do. A clip stands for a patient: the draw takes at most one clip per patient, and the comparison stops
+when the folds table or the export lists a patient twice (`one_clip_per_patient`), where resampling clips would
+understate the uncertainty.
 
     python -m evals.view_classifier.old_vs_new --config CONFIG [--arm arm_b] [--pseudo off] [--out DIR]
 """
@@ -60,6 +62,14 @@ def outside_repo(path):
     root, target = os.path.realpath(REPO), os.path.realpath(path)
     if os.path.commonpath([root, target]) == root:
         raise ValueError("--out must be outside the repository.")
+
+
+def one_clip_per_patient(patient_ids, table):
+    """Raise when a patient has several clips: every interval here resamples clips as if each were a patient."""
+    ids = pd.Series(patient_ids, dtype=str).str.strip()
+    if ids.duplicated().any():
+        raise ValueError(f"{int(ids.duplicated().sum())} clips of {table} belong to a patient listed before: the "
+                         "intervals resample clips, which stand for patients only with one clip per patient.")
 
 
 def rate(x, samples, seed):
@@ -118,6 +128,7 @@ def clip_table(cfg, arm, pseudo):
     classes, parent = vc.from_config(cfg)
     merge = vc.label_map(cfg, classes)            # blocked classes are scored as their parents
     labels = read_folds(p["folds"], classes, merge)
+    one_clip_per_patient(labels.patient_id, "the folds table")
     for column in ("global_key", "predicted_view", "human_view"):
         if column not in labels.columns:
             raise ValueError(f"The folds table lacks {column}: it was not written from a label export.")
@@ -246,6 +257,8 @@ def export_rows(cfg):
     if cfg.get("label_batches") is not None:
         e = e[vl.batch_numbers(e).isin(vl.parse_batches(cfg["label_batches"]))]
     e = e[e.label_status.str.strip().str.lower() == "done"].copy()
+    if "patient_id" in e.columns:
+        one_clip_per_patient(e.patient_id, "the export's done rows")
     e["prefill"] = e.predicted_view.map(vc.canonical)
     e["answer"] = e.human_view.map(vc.canonical)
     e["batch"] = e.batch.astype(str).str.strip() if "batch" in e.columns else "1"

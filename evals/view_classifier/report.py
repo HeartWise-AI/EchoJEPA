@@ -148,7 +148,8 @@ def pseudo_precision(t, probs, cfg, classes, parent):
     """For each pseudo-labelled old class: of the pool clips the classifier gives it, how many the reviewers gave
     its new class, overall and at the pseudo-label threshold. The pool has about 22 clips per class: a rough check."""
     threshold = float(cfg["pseudo"]["threshold"])
-    mapping = vc.pseudo_label_classes(new=classes, parent=parent, exclude=cfg["pseudo"].get("exclude_classes", ()))
+    mapping = vc.pseudo_label_classes(new=classes, parent=parent, exclude=cfg["pseudo"].get("exclude_classes", ()),
+                                      blocked=vc.blocked_classes(cfg, classes, parent))
     pred = np.asarray(vc.OLD_CLASSES)[probs.argmax(axis=1)]
     pmax = probs.max(axis=1)
     rows = []

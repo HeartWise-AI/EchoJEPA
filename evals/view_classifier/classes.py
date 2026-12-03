@@ -26,8 +26,10 @@ it into its parent; nothing is merged automatically, so the class list a model o
 A config may block classes (`blocked_classes`, a list; read by `blocked_classes`): a blocked class stays in `classes`
 and in every output (its `p_<class>` column, in order), but arm B masks its logit in training, validation and
 inference, so its probability is exactly 0 and it is never the top view. Its human labels are trained (and scored) as
-its parent, which must be another, unblocked class of the list (`label_map` = `label_merge` plus {blocked: parent}).
-The support gate skips blocked classes. Used to keep a view in the output list before it has enough labels.
+its parent, which must be another, unblocked class of the list whose own parent is that same old class
+(`label_map` = `label_merge` plus {blocked: parent}); so every old class keeps an unmasked output. The support gate
+skips blocked classes, and so does `pseudo_label_classes`. Used to keep a view in the output list before it has
+enough labels.
 """
 
 import json
@@ -85,12 +87,14 @@ def children(old_class, new=NEW_CLASSES, parent=None):
     return [c for c in new if parent[c] == old_class]
 
 
-def pseudo_label_classes(old=OLD_CLASSES, new=NEW_CLASSES, parent=None, exclude=()):
+def pseudo_label_classes(old=OLD_CLASSES, new=NEW_CLASSES, parent=None, exclude=(), blocked=()):
     """{old class: new class} for the old classes with exactly one descendant, which is then their pseudo-label;
-    `exclude` removes more old classes (for example `OTHER`)."""
+    `exclude` removes more old classes (for example `OTHER`). `blocked` (`blocked_classes`) are not counted as
+    descendants: their labels are trained as their parent, so they do not split the old class."""
     out = {}
+    blocked = set(blocked)
     for o in old:
-        kids = children(o, new, parent)
+        kids = [c for c in children(o, new, parent) if c not in blocked]
         if len(kids) == 1 and o not in set(exclude):
             out[o] = kids[0]
     return out
@@ -208,10 +212,12 @@ def blocked_classes(cfg, names=None, parent=None):
     unknown = sorted(b for b in blocked if b not in names)
     if unknown:
         raise ValueError(f"`blocked_classes` names that are not classes: {unknown}.")
-    bad = sorted(b for b in blocked if parent[b] == b or parent[b] not in names or parent[b] in blocked)
+    bad = sorted(b for b in blocked if parent[b] == b or parent[b] not in names or parent[b] in blocked
+                 or parent[parent[b]] != parent[b])
     if bad:
         raise ValueError(f"`blocked_classes` {bad}: a blocked class needs a parent that is another, unblocked "
-                         "class of the list (its labels are trained as that class).")
+                         "class of the list and descends from that same old class (its labels are trained as that "
+                         "class, which keeps the old class's probability once the blocked logit is masked).")
     return tuple(c for c in names if c in set(blocked))
 
 

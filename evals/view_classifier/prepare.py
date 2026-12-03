@@ -18,7 +18,8 @@ labels, printed as counts and metrics only. Uses the `pool` tables when they exi
 - `folds.csv`: the usable labels (`labels.read_labels`) checked against the pool and the train split, without clips
   the decoder cannot read, with `clip_id`, `y` and `fold` (`folds.fold_table`).
 - `label_drops.csv`: dropped labels by reason; `class_by_fold.csv`; `pseudo_labels.csv`: the readable candidates;
-  `folds.json`: inputs' sha256, counts, settings. Refuses to overwrite an existing `folds.csv`.
+  `folds.json`: inputs' sha256, counts, settings. Refuses to overwrite an existing `folds.csv`, which is written
+  last (a run stopped before it can be run again).
 
     python -m evals.view_classifier.prepare pool --config CONFIG
     python -m evals.view_classifier.prepare check --config CONFIG [--labels EXPORT]
@@ -101,7 +102,15 @@ def pseudo_enabled(cfg):
     return bool((cfg.get("pseudo") or {}).get("enabled", True))
 
 
+POOL_OUTPUTS = ("pool_clips.csv", "archive_counts.json", "pool_old_probs.csv", "pseudo_candidates.csv",
+                "cache_clips.csv", "pool.json")
+
+
 def pool(cfg):
+    """Every table is computed before anything is written; the previous outputs (`POOL_OUTPUTS`) are then removed
+    and the new ones written, `pool.json` last. A failure while computing leaves the previous outputs whole; a
+    failure while writing leaves some missing (the later stages then stop on a missing file), never two generations
+    side by side."""
     p, ps = cfg["paths"], cfg["pseudo"]
     out = p["inputs"]
     outside_repo(out)
@@ -114,19 +123,16 @@ def pool(cfg):
         print("note: the pool has patients with more than one clip; folds group them.")
     splits = pd.read_csv(p["patient_splits"], dtype=str)
     vl.check_train_split(picked.patient_id, splits)
-    picked[["global_key", "patient_id", "study_id", "video_path", "dicom_path", "view", "acq_category", "batch"]] \
-        .to_csv(os.path.join(out, "pool_clips.csv"), index=False)
 
     videos = pd.read_parquet(p["videos"], columns=VIDEO_COLUMNS)
     videos["patient_id"] = videos.patient_id.astype(str).str.strip()
     archive = {"all_splits": videos.view.value_counts().to_dict(),
                "pseudo_eligible_train": videos[vl.eligible_for_pseudo(videos)].view.value_counts().to_dict()}
-    with open(os.path.join(out, "archive_counts.json"), "w") as f:
-        json.dump({k: {str(a): int(b) for a, b in v.items()} for k, v in archive.items()}, f, indent=1)
 
     train_patients = set(splits.patient_id[splits.split == "train"].str.strip())
     classes, parent = vc.from_config(cfg)
-    mapping = vc.pseudo_label_classes(new=classes, parent=parent, exclude=ps.get("exclude_classes", ()))
+    mapping = vc.pseudo_label_classes(new=classes, parent=parent, exclude=ps.get("exclude_classes", ()),
+                                      blocked=vc.blocked_classes(cfg, classes, parent))
     if not pseudo_enabled(cfg):
         mapping = {}
     candidates = videos[vl.eligible_for_pseudo(videos) & videos.view.isin(list(mapping))
@@ -136,8 +142,6 @@ def pool(cfg):
     if pool_probs[list(vc.OLD_CLASSES)].isna().any(axis=None):
         print(f"note: {int(pool_probs[list(vc.OLD_CLASSES)].isna().any(axis=1).sum())} pool clips have no "
               "probabilities in the master metadata.")
-    pool_probs.drop(columns=["dicom_path"]).rename(columns={c: f"p_{c}" for c in vc.OLD_CLASSES}) \
-        .to_csv(os.path.join(out, "pool_old_probs.csv"), index=False)
     if mapping:
         by_video = candidates[["video_path", "dicom_path"]].merge(probs, on="dicom_path").drop(columns=["dicom_path"])
         pseudo = vl.select_pseudo_labels(candidates, by_video, train_patients, set(picked.patient_id), mapping,
@@ -145,11 +149,9 @@ def pool(cfg):
                                          seed=int(ps.get("seed", 0)))
     else:                                       # pseudo.enabled: false (or no class can give a pseudo-label)
         pseudo = pd.DataFrame(columns=PSEUDO_COLUMNS)
-    pseudo.to_csv(os.path.join(out, "pseudo_candidates.csv"), index=False)
     clips = pd.DataFrame({"clip_id": list(picked.video_path) + list(pseudo.video_path), "split": "train"})
     if clips.clip_id.duplicated().any():
         raise ValueError("A pseudo-labelled clip is also in the pool.")
-    clips.to_csv(os.path.join(out, "cache_clips.csv"), index=False)
     summary = {"pseudo_label_classes": mapping, "pool_clips": len(picked),
                "pool_patients": int(picked.patient_id.nunique()),
                "pool_per_batch": picked.batch.value_counts().sort_index().to_dict(),
@@ -157,6 +159,18 @@ def pool(cfg):
                "pseudo_settings": ps, "cache_clips": len(clips),
                "inputs_sha256": {k: vl.file_sha256(p[k]) for k in ("patient_splits", "class_mapping")},
                "pool_sha256": [vl.file_sha256(x) for x in pool_paths(p)]}
+
+    for name in POOL_OUTPUTS:                     # no table of the previous run survives next to the new ones
+        if os.path.exists(os.path.join(out, name)):
+            os.remove(os.path.join(out, name))
+    picked[["global_key", "patient_id", "study_id", "video_path", "dicom_path", "view", "acq_category", "batch"]] \
+        .to_csv(os.path.join(out, "pool_clips.csv"), index=False)
+    with open(os.path.join(out, "archive_counts.json"), "w") as f:
+        json.dump({k: {str(a): int(b) for a, b in v.items()} for k, v in archive.items()}, f, indent=1)
+    pool_probs.drop(columns=["dicom_path"]).rename(columns={c: f"p_{c}" for c in vc.OLD_CLASSES}) \
+        .to_csv(os.path.join(out, "pool_old_probs.csv"), index=False)
+    pseudo.to_csv(os.path.join(out, "pseudo_candidates.csv"), index=False)
+    clips.to_csv(os.path.join(out, "cache_clips.csv"), index=False)
     with open(os.path.join(out, "pool.json"), "w") as f:
         json.dump(summary, f, indent=1, default=str)
     print(json.dumps({k: summary[k] for k in ("pool_clips", "pseudo_clips", "cache_clips")}))
@@ -256,7 +270,9 @@ def check(cfg):
     min_support = int(cfg["report"].get("min_class_support", 10))
     evaluated = vr.evaluated_classes(labels, classes, parent, min_support)
     print(f"\nevaluated classes (>= {min_support} labels):", [c for c, e in zip(classes, evaluated["new"]) if e])
-    print("below the minimum support:", [c for c, e in zip(classes, evaluated["new"]) if not e])
+    print("below the minimum support:", [c for c, e in zip(classes, evaluated["new"]) if not e and c not in targets])
+    if targets:
+        print("blocked (labels scored as the parent, not scored themselves):", list(targets))
     probs_path = os.path.join(p["inputs"], "pool_old_probs.csv")
     if os.path.exists(probs_path):
         old = pd.read_csv(probs_path, dtype={"global_key": str})
@@ -332,7 +348,6 @@ def make_folds(cfg, workers=8):
     if usable.patient_id.duplicated().any():
         print("note: some patients have several labelled clips; each patient stays in one fold.")
     table = vf.fold_table(usable, k=int(cv["k"]), seed=int(cv.get("seed", 0)))
-    table.to_csv(p["folds"], index=False)
     drops.to_csv(os.path.join(out, "label_drops.csv"), index=False)
     vf.class_by_fold(table).to_csv(os.path.join(out, "class_by_fold.csv"))
     label_counts(table, classes).to_csv(os.path.join(out, "class_by_batch.csv"))
@@ -350,6 +365,8 @@ def make_folds(cfg, workers=8):
               "classes_without_labels": [c for c in classes if c not in set(table.label)]}
     with open(os.path.join(out, "folds.json"), "w") as f:
         json.dump(record, f, indent=1)
+    # Last: an existing folds.csv freezes the snapshot, so a run that failed before this line can be run again.
+    table.to_csv(p["folds"], index=False)
     print(json.dumps({k: record[k] for k in ("usable", "dropped", "pseudo_labels", "classes_without_labels")}))
 
 
