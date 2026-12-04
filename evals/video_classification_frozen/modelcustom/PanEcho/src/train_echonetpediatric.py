@@ -15,7 +15,7 @@ from sklearn.utils import compute_class_weight
 from dataset import EchoNetPediatricDataset
 from ddp_utils import is_main_process, setup_for_distributed
 from models import FrameTransformer, MultiTaskModel
-from utils import Task, load_tasks, set_seed, worker_init_fn, val_worker_init_fn, train_echonetpediatric, validate_echonetpediatric, evaluate_echonetpediatric
+from utils import Task, latest_checkpoint, load_checkpoint, load_tasks, set_seed, worker_init_fn, val_worker_init_fn, train_echonetpediatric, validate_echonetpediatric, evaluate_echonetpediatric
 
 def init_distributed():
     dist_url = 'env://'  # default
@@ -173,9 +173,8 @@ def main(args):
 
         # Transfer pretrained weights
         if args.model_dir_path != '':
-            chkpts = [f for f in os.listdir(args.model_dir_path) if f.endswith('.pt')]
-            idx = np.argmax([int(f.split('.')[0].split('-')[-1]) for f in chkpts])
-            chkpt = torch.load(os.path.join(args.model_dir_path, chkpts[idx]), map_location='cpu', weights_only=True)
+            chkpt_path, _ = latest_checkpoint(args.model_dir_path)
+            chkpt = load_checkpoint(chkpt_path)
 
             msg = model.load_state_dict(chkpt['weights'], strict=False)
             print(f'Loading best weights...')

@@ -1,7 +1,11 @@
 import os
+import functools
 import gc
 import json
+import pickle
 import random
+import re
+import threading
 import time
 
 import matplotlib.pyplot as plt
@@ -18,6 +22,45 @@ from sklearn import metrics
 from ddp_utils import all_gather, is_main_process
 
 TASKS_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'content', 'tasks.json')
+CHKPT_NAME = re.compile(r'chkpt_epoch-([0-9]+)\.pt')
+
+_loading = threading.local()
+
+def _refuse_during_checkpoint_load(jit_load):
+    @functools.wraps(jit_load)
+    def load(*args, **kwargs):
+        if getattr(_loading, 'checkpoint', False):
+            raise pickle.UnpicklingError('A TorchScript archive is not a checkpoint of weights: refused, not run.')
+        return jit_load(*args, **kwargs)
+
+    return load
+
+if torch.__version__ < '2.6':
+    # torch < 2.6 (content/panecho.yml pins 2.1.0) hands a TorchScript archive to `torch.jit.load` even with
+    # `weights_only=True`, and loading it runs the archive's code (GHSA-53q9-r3pm-6pq6).
+    torch.jit.load = _refuse_during_checkpoint_load(torch.jit.load)
+
+def latest_checkpoint(model_dir):
+    """Path and epoch of the highest-epoch `chkpt_epoch-<n>.pt` in `model_dir`; other files are ignored."""
+    chkpts = {}
+    for f in os.listdir(model_dir):
+        match = CHKPT_NAME.fullmatch(f)
+        if match:
+            chkpts[int(match.group(1))] = f
+    if not chkpts:
+        raise FileNotFoundError(f'no chkpt_epoch-<n>.pt checkpoint in {model_dir}')
+    epoch = max(chkpts)
+    return os.path.join(model_dir, chkpts[epoch]), epoch
+
+def load_checkpoint(path):
+    """`torch.load(path, weights_only=True)` from one open handle, with a TorchScript archive refused, not run."""
+    previous = getattr(_loading, 'checkpoint', False)
+    _loading.checkpoint = True
+    try:
+        with open(path, 'rb') as f:
+            return torch.load(f, map_location='cpu', weights_only=True)
+    finally:
+        _loading.checkpoint = previous
 
 class Task():
     """Echocardiography interpretation task object."""
