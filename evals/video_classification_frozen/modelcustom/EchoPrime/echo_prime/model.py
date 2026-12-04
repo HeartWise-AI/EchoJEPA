@@ -5,6 +5,8 @@ import glob
 import json
 import pickle
 import random
+import functools
+import threading
 
 # Third-party library imports
 import torch
@@ -37,6 +39,36 @@ def load_plain_pickle(path):
         return _PlainUnpickler(f).load()
 
 
+_loading = threading.local()
+
+
+def _refuse_during_weights_only_load(jit_load):
+    @functools.wraps(jit_load)
+    def load(*args, **kwargs):
+        if getattr(_loading, "weights_only", False):
+            raise pickle.UnpicklingError("A TorchScript archive is not an EchoPrime weight file: refused, not run.")
+        return jit_load(*args, **kwargs)
+
+    return load
+
+
+if torch.__version__ < "2.6":
+    # torch < 2.6 hands a TorchScript archive to `torch.jit.load` even with `weights_only=True`, and loading it
+    # runs the archive's code (GHSA-53q9-r3pm-6pq6). torch 2.6 refuses it.
+    torch.jit.load = _refuse_during_weights_only_load(torch.jit.load)
+
+
+def load_weights(path, map_location=None):
+    """`torch.load(path, weights_only=True)`, with a TorchScript archive refused, not run, on every torch version."""
+    previous = getattr(_loading, "weights_only", False)
+    _loading.weights_only = True
+    try:
+        with open(path, "rb") as f:
+            return torch.load(f, map_location=map_location, weights_only=True)
+    finally:
+        _loading.weights_only = previous
+
+
 class EchoPrime:
     def __init__(self, device=None, lang='en'):
         """
@@ -51,7 +83,7 @@ class EchoPrime:
         utils.initialize_language(lang)
         
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        checkpoint = torch.load("model_data/weights/echo_prime_encoder.pt",map_location=device, weights_only=True)
+        checkpoint = load_weights("model_data/weights/echo_prime_encoder.pt",map_location=device)
         echo_encoder = torchvision.models.video.mvit_v2_s()
         echo_encoder.head[-1] = torch.nn.Linear(echo_encoder.head[-1].in_features, 512)
         echo_encoder.load_state_dict(checkpoint)
@@ -60,7 +92,7 @@ class EchoPrime:
         for param in echo_encoder.parameters():
             param.requires_grad = False
             
-        vc_state_dict = torch.load("model_data/weights/view_classifier.pt", weights_only=True)
+        vc_state_dict = load_weights("model_data/weights/view_classifier.pt")
         view_classifier = torchvision.models.convnext_base()
         view_classifier.classifier[-1] = torch.nn.Linear(
             view_classifier.classifier[-1].in_features, 11
@@ -89,8 +121,8 @@ class EchoPrime:
     
         # Load candidate reports
         self.candidate_studies=list(pd.read_csv("model_data/candidates_data/candidate_studies.csv")['Study'])
-        candidate_embeddings_p1=torch.load("model_data/candidates_data/candidate_embeddings_p1.pt", weights_only=True)
-        candidate_embeddings_p2=torch.load("model_data/candidates_data/candidate_embeddings_p2.pt", weights_only=True)
+        candidate_embeddings_p1=load_weights("model_data/candidates_data/candidate_embeddings_p1.pt")
+        candidate_embeddings_p2=load_weights("model_data/candidates_data/candidate_embeddings_p2.pt")
         self.candidate_embeddings=torch.cat((candidate_embeddings_p1,candidate_embeddings_p2),dim=0)
         candidate_reports=load_plain_pickle("model_data/candidates_data/candidate_reports.pkl")
         self.candidate_reports = [utils.phrase_decode(vec_phr) for vec_phr in tqdm(candidate_reports)]
