@@ -4,12 +4,13 @@ import torch.nn.functional as F
 import numpy as np
 import transformers
 from echo_prime import EchoPrimeTextEncoder
+from echo_prime.model import load_weights
 
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 ## load the echo encoder
-checkpoint = torch.load("model_data/weights/echo_prime_encoder.pt",map_location=device, weights_only=True)
+checkpoint = load_weights("model_data/weights/echo_prime_encoder.pt",map_location=device)
 echo_encoder = torchvision.models.video.mvit_v2_s()
 echo_encoder.head[-1] = torch.nn.Linear(echo_encoder.head[-1].in_features, 512)
 echo_encoder.load_state_dict(checkpoint)
@@ -22,7 +23,7 @@ print(f"Echo embedding shape is {echo_encoder(torch.zeros(1,3,16,224,224).to(dev
 
 ## load the text encoder
 text_encoder=EchoPrimeTextEncoder(device=device)
-text_encoder.load_state_dict(torch.load("model_data/weights/echo_prime_text_encoder.pt", weights_only=True))
+text_encoder.load_state_dict(load_weights("model_data/weights/echo_prime_text_encoder.pt"))
 text_encoder.eval()
 
 # produces 512 dimensional embedding
