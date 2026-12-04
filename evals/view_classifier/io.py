@@ -58,7 +58,7 @@ def read_pseudo(path, labels, classes=vc.NEW_CLASSES, merge=None):
 def read_run_inputs(cfg, use_pseudo):
     paths = cfg["paths"]
     classes, _ = vc.from_config(cfg)
-    merge = vc.label_merge(cfg, classes)
+    merge = vc.label_map(cfg, classes)            # label_merge, and blocked classes to their parents
     labels = read_folds(paths["folds"], classes, merge)
     pseudo = read_pseudo(paths["pseudo_labels"], labels, classes, merge) if use_pseudo else None
     return labels, pseudo

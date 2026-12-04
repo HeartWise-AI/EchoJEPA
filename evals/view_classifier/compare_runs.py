@@ -53,7 +53,7 @@ def oof_runs(runs_dir):
 def target_classes(configs):
     """(classes, parents, label merge) of the last config: the class list every snapshot is scored on."""
     classes, parent = vc.from_config(configs[-1])
-    return classes, parent, vc.label_merge(configs[-1], classes)
+    return classes, parent, vc.label_map(configs[-1], classes)
 
 
 def class_map(cfg, configs):
@@ -75,7 +75,7 @@ def same_labels(configs):
     first = None
     for cfg in configs:
         classes, _ = class_map(cfg, configs)
-        labels = read_folds(cfg["paths"]["folds"], classes, vc.label_merge(cfg, classes))[["clip_id", "label", "fold"]]
+        labels = read_folds(cfg["paths"]["folds"], classes, vc.label_map(cfg, classes))[["clip_id", "label", "fold"]]
         labels["label"] = vc.merge_labels(labels.label, merge)
         labels["y"] = labels.label.map({c: i for i, c in enumerate(target)})
         if labels.y.isna().any():

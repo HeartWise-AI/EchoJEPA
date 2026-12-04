@@ -285,6 +285,8 @@ def main(argv=None):
         raise ValueError(f"{args.arm!r} is not a pooled-readout arm: its config section needs `readout`, and the "
                          "first runs' folders (arm_a, arm_b) are never written.")
     torch.set_num_threads(args.threads)
+    if vc.blocked_classes(cfg):
+        raise SystemExit("blocked_classes needs arm B's logit mask; arm A has none (remove the key for arm A).")
     labels, pseudo = read_run_inputs(cfg, args.pseudo == "on")
     out = run_dir(cfg, args.arm, args.pseudo)
     classes, _ = vc.from_config(cfg)

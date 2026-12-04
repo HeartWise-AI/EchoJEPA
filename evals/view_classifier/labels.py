@@ -103,9 +103,17 @@ def batch_numbers(labels):
 
 def check_against_pool(labels, pool):
     """Each label's clip as drawn for labelling (`picked_clips.csv`: global_key, patient_id, video_path, view):
-    raise when a key is not in the pool or its patient or video differs. Returns `labels` with `pool_view`, the
-    classifier's view at the draw."""
+    raise when a key is not in the pool or its patient or video differs, or (when both tables have a `batch` column:
+    a pool of several picked lists) its batch differs. Returns `labels` with `pool_view`, the classifier's view at the
+    draw."""
     pool = pool.drop_duplicates("global_key")
+    if "batch" in labels.columns and "batch" in pool.columns:
+        batch = labels[["global_key", "batch"]].merge(pool[["global_key", "batch"]], on="global_key", how="inner",
+                                                      suffixes=("", "_pool"))
+        differs = pd.to_numeric(batch.batch, errors="coerce") != pd.to_numeric(batch.batch_pool, errors="coerce")
+        if differs.any():
+            raise ValueError(f"{int(differs.sum())} labels name another batch than the pool's list of the same key: "
+                             "were the picked lists given to the export in the config's order?")
     merged = labels.merge(pool[["global_key", "patient_id", "video_path", "view"]].rename(
         columns={"patient_id": "pool_patient", "video_path": "pool_video", "view": "pool_view"}),
         on="global_key", how="left", validate="one_to_one")

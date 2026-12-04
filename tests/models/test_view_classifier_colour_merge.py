@@ -256,6 +256,56 @@ class TestLabelMerge(unittest.TestCase):
             with self.assertRaises(ValueError):                         # the larger list last: RVOT has no target
                 cr.compare(configs[::-1], os.path.join(tmp, "s3", "x"))
 
+    def test_partial_merge_keeps_four_added_views_as_classes(self):
+        """Two added views merged, four kept as classes under their parents' rows (the s5 list): the head splits
+        each parent's probability among its children, the folds of the 29-class snapshot are read with only the two
+        merges, and this list can be scored on the 23-class one (it adds its four classes' probabilities)."""
+        import math
+        import torch
+        import torch.nn as nn
+        from evals.view_classifier import metrics as vm
+        kept = {"SUBCOSTAL_4C": "SUBCOSTAL", "SUBCOSTAL_IVC": "SUBCOSTAL", "PLAX_ZOOM_MV": "PLAX_ZOOM",
+                "AORTA_ASC": "PLAX"}
+        partial = {"RVOT": "PSAX_AV", "A4C_RV": "A4C"}
+        mid = dict(SMALL, **kept)
+        names, parent = vc.from_config({"classes": mid})
+        self.assertEqual(len(names), 27)
+        self.assertEqual(vc.label_merge({"classes": mid, "label_merge": partial}), partial)
+        with self.assertRaises(ValueError):                             # a kept class cannot also be merged
+            vc.label_merge({"classes": mid, "label_merge": dict(partial, AORTA_ASC="PLAX")})
+        rows = dict(zip(names, vc.head_rows(vc.OLD_CLASSES, names, parent)))
+        for c, k in (("SUBCOSTAL", 3), ("SUBCOSTAL_IVC", 3), ("PLAX_ZOOM", 3), ("PLAX_ZOOM_MV", 3), ("PLAX", 2),
+                     ("AORTA_ASC", 2), ("PSAX_MID", 3), ("A4C", 1), ("PSAX_AV", 1)):
+            self.assertEqual(rows[c][0], vc.OLD_CLASSES.index(parent[c]))
+            self.assertAlmostEqual(rows[c][1], -math.log(k))
+        torch.manual_seed(0)
+        old = nn.Linear(8, len(vc.OLD_CLASSES))
+        new = mvit.extend_head(old, vc.OLD_CLASSES, names, parent)
+        x = torch.randn(5, 8)
+        p_new = torch.softmax(new(x), -1).detach().numpy()
+        np.testing.assert_allclose(vm.collapse_probabilities(p_new, names, parent, vc.OLD_CLASSES),
+                                   torch.softmax(old(x), -1).detach().numpy(), rtol=1e-5, atol=1e-6)
+        j = names.index
+        np.testing.assert_allclose(p_new[:, j("AORTA_ASC")], p_new[:, j("PLAX")], rtol=1e-6)
+        large = tuple(LARGE)
+        written = ["RVOT", "A4C_RV", "AORTA_ASC", "SUBCOSTAL_4C", "SUBCOSTAL_IVC", "PLAX_ZOOM_MV", "PSAX_MID"]
+        t = pd.DataFrame({"clip_id": [f"/v/{i}" for i in range(7)], "patient_id": list("abcdefg"), "label": written,
+                          "y": [large.index(c) for c in written], "fold": [0, 1, 2, 3, 4, 0, 1]})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "folds.csv")
+            t.to_csv(path, index=False)
+            got = vio.read_folds(path, names, partial)
+            self.assertEqual(list(got.label), ["PSAX_AV", "A4C"] + written[2:])
+            self.assertEqual(list(got.y), [names.index(c) for c in got.label])
+            mid_cfg = {"paths": {"folds": path, "runs": os.path.join(tmp, "s5")}, "classes": mid,
+                       "label_merge": partial}
+            small_cfg = {"paths": {"folds": path, "runs": os.path.join(tmp, "s4")}, "classes": SMALL,
+                         "label_merge": MERGE}
+            _, mapped = cr.class_map(mid_cfg, [mid_cfg, small_cfg])
+            self.assertEqual(dict(zip(names, mapped))["SUBCOSTAL_IVC"], "SUBCOSTAL")
+            with self.assertRaises(ValueError):                         # the 23-class list cannot be scored on it
+                cr.same_labels([small_cfg, mid_cfg])
+
     def test_to_target_sums(self):
         p = np.array([[0.1, 0.2, 0.7]])
         np.testing.assert_allclose(cr.to_target(p, ["A", "B", "C"], ["A", "A", "C"], ["A", "C"]), [[0.3, 0.7]])

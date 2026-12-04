@@ -3,6 +3,7 @@
 """Archive inference (`infer_archive`) on CPU with synthetic videos and a tiny fake model: the plan, sharded streams,
 resuming, the merge's one-row-per-clip check, unreadable clips, and the optional group rule."""
 
+import json
 import os
 import tempfile
 import unittest
@@ -127,6 +128,33 @@ class TestInferArchive(unittest.TestCase):
         with self.assertRaises(ValueError):                              # the model's classes differ
             self.main("plan", "--config", self.config, "--manifest", self.manifest,
                       "--out", os.path.join(self.tmp.name, "b"))
+
+    def test_plan_names_the_classes_below_the_minimum_support(self):
+        self.main("plan", "--config", self.config, "--manifest", self.manifest, "--out", self.out)
+        record, _ = ia.read_plan(self.out)
+        self.assertIsNone(record["below_min_support"])                    # no folds table in this config
+        self.assertEqual(record["min_class_support"], 10)
+        written = ["A4C"] * 12 + ["PLAX"] * 3 + ["RVOT"] * 10                # RVOT counts as PSAX_AV
+        names = list(CLASSES) + ["RVOT"]
+        folds = pd.DataFrame({"clip_id": [f"/v/{i}" for i in range(len(written))],
+                              "patient_id": [str(i) for i in range(len(written))], "label": written,
+                              "y": [names.index(c) for c in written], "fold": np.arange(len(written)) % 5})
+        fpath = os.path.join(self.tmp.name, "folds.csv")
+        folds.to_csv(fpath, index=False)
+        cfg = dict(self.cfg, paths=dict(self.cfg["paths"], folds=fpath), label_merge={"RVOT": "PSAX_AV"})
+        yaml.safe_dump(cfg, open(self.config, "w"), sort_keys=False)
+        out = os.path.join(self.tmp.name, "b")
+        self.main("plan", "--config", self.config, "--manifest", self.manifest, "--out", out)
+        record, _ = ia.read_plan(out)
+        self.assertEqual(record["human_labels_per_class"]["A4C"], 12)
+        self.assertEqual(record["human_labels_per_class"]["PSAX_AV"], 10)
+        self.assertEqual(record["human_labels_per_class"]["PLAX"], 3)
+        self.assertEqual(record["below_min_support"], [c for c in CLASSES if c not in ("A4C", "PSAX_AV")])
+        args = ia.argparse.Namespace(out=out, stream=0, streams=1, device="cpu", workers=0, batch=2)
+        ia.run(args, model_loader=fake_loader)
+        self.main("merge", "--out", out)
+        merged = json.load(open(os.path.join(out, "merge.json")))
+        self.assertEqual(merged["below_min_support"], record["below_min_support"])
 
 
 class TestLoadModel(TestInferArchive):
