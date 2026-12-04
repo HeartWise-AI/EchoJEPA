@@ -2,19 +2,22 @@
 
 """PanEcho training must not run code from the pickled task array.
 
-The pediatric trainer always loads its task list from a fixed path. The main
-trainer loads `041824_tasks.npy` from the data directory, and the EchoNet-Dynamic
-trainer loads that array from the sibling of the data directory. Each call passes
-`allow_pickle=True`. These tests put a NumPy object array at the path each
-`main` reads, then start that `main`. They fail while loading the array runs code.
+The main trainer used to load `041824_tasks.npy` from the data directory, and the
+EchoNet-Dynamic trainer that array from the sibling of the data directory, each with
+`allow_pickle=True`. These tests put a NumPy object array at the path each `main`
+read, then start that `main`. They fail while loading the array runs code.
+
+The pediatric trainer read its array from a fixed path outside the repository
+(`PEDIATRIC_TASKS`), which a test cannot write without root. Its test starts that
+`main` and fails if anything loads a NumPy file with pickling allowed.
 """
 
 import argparse
 import os
-import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 os.environ.setdefault("MPLBACKEND", "Agg")
 
@@ -26,6 +29,7 @@ PEDIATRIC_TASKS = "/mnt/nfs_echo_yale/010624_multiview_preprocessed/041824_tasks
 
 _SAVED_PATH = None
 _BEFORE_MODULES = None
+_SHADOWED = {}
 _TRAINER_MODULES = (
     "train",
     "train_echonetdynamic",
@@ -43,13 +47,20 @@ def setUpModule():
     _BEFORE_MODULES = set(sys.modules)
     if SRC not in sys.path:
         sys.path.insert(0, SRC)
+    # Under `unittest discover -s tests`, the test packages `models` and `utils` are already imported under the
+    # trainers' module names; set them aside so the trainers import their own `models.py` and `utils.py`.
+    for name in _TRAINER_MODULES:
+        if name in sys.modules:
+            _SHADOWED[name] = sys.modules.pop(name)
 
 
 def tearDownModule():
     sys.path[:] = _SAVED_PATH
     for name in _TRAINER_MODULES:
-        if name not in _BEFORE_MODULES:
+        if name not in _BEFORE_MODULES or name in _SHADOWED:
             sys.modules.pop(name, None)
+    sys.modules.update(_SHADOWED)
+    _SHADOWED.clear()
 
 
 def _marker_array(path):
@@ -68,15 +79,6 @@ def _write_tasks(path, sentinel):
             previous = handle.read()
     np.save(path, _marker_array(sentinel))
     return previous
-
-
-def _restore_tasks(path, previous):
-    if previous is None:
-        if os.path.exists(path):
-            os.remove(path)
-        return
-    with open(path, "wb") as handle:
-        handle.write(previous)
 
 
 def _training_args(data_dir, output_dir):
@@ -120,38 +122,6 @@ def _assert_object_npy(testcase, path):
         header = handle.read(128)
     testcase.assertEqual(magic, b"\x93NUMPY")
     testcase.assertIn(b"|O", header)
-
-
-def _ensure_directory(path):
-    """Create `path` when this user cannot, and return directories created for it."""
-    created = []
-    cursor = path
-    missing = []
-    while cursor and not os.path.isdir(cursor):
-        missing.append(cursor)
-        cursor = os.path.dirname(cursor)
-    if not missing:
-        if os.access(path, os.W_OK):
-            return created
-        raise PermissionError(path)
-    if os.access(cursor or "/", os.W_OK):
-        for folder in reversed(missing):
-            os.mkdir(folder)
-            created.append(folder)
-        return created
-    subprocess.check_call(["sudo", "mkdir", "-p", path])
-    subprocess.check_call(["sudo", "chown", f"{os.getuid()}:{os.getgid()}", path])
-    return list(reversed(missing))
-
-
-def _remove_created(created):
-    for folder in reversed(created):
-        if not os.path.isdir(folder):
-            continue
-        try:
-            os.rmdir(folder)
-        except OSError:
-            subprocess.check_call(["sudo", "rmdir", folder])
 
 
 class PanEchoTaskArrayPickleTest(unittest.TestCase):
@@ -208,13 +178,18 @@ class PanEchoTaskArrayPickleTest(unittest.TestCase):
             os.makedirs(folder)
             with open(os.path.join(folder, "FileList.csv"), "w", encoding="utf-8") as handle:
                 handle.write("FileName,Split,EF\nabc-1,0,55\n")
-        created = _ensure_directory(os.path.dirname(PEDIATRIC_TASKS))
-        self.addCleanup(_remove_created, created)
-        previous = _write_tasks(PEDIATRIC_TASKS, self.sentinel)
-        self.addCleanup(_restore_tasks, PEDIATRIC_TASKS, previous)
-        _assert_object_npy(self, PEDIATRIC_TASKS)
-        self.assertFalse(os.path.exists(self.sentinel))
-        self._ran(lambda: train_echonetpediatric.main(_training_args(data_dir, self.output)))
+        pickled = []
+        real_load = np.load
+
+        def load(*args, **kwargs):
+            if kwargs.get("allow_pickle"):
+                pickled.append(args[0] if args else kwargs.get("file"))
+                raise AssertionError("np.load with allow_pickle=True")
+            return real_load(*args, **kwargs)
+
+        with mock.patch.object(np, "load", load):
+            self._ran(lambda: train_echonetpediatric.main(_training_args(data_dir, self.output)))
+        self.assertEqual(pickled, [], "the pediatric trainer loads a NumPy file with pickling allowed")
 
 
 if __name__ == "__main__":

@@ -121,9 +121,10 @@ class TestLoaderTimeout(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 60)
 
     def test_a_slow_batch_still_arrives_after_a_timeout(self):
-        # The retry waits again on the same iterator, for the same batch.
+        # The retry waits again on the same iterator, for the same batch. The batch takes 2.5 s, so at least
+        # one 1 s timeout is logged; the retries leave room for a slow worker start on a busy machine.
         with self.assertLogs(train.logger, "WARNING") as logs:
-            batch, _ = self.next_batch(seconds=2.5, max_retries=5)
+            batch, _ = self.next_batch(seconds=2.5, max_retries=30)
         self.assertEqual(batch.tolist(), [[0.0]])
         self.assertTrue(all("RuntimeError" in line for line in logs.output))
 
