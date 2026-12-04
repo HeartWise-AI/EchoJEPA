@@ -26,6 +26,7 @@ PEDIATRIC_TASKS = "/mnt/nfs_echo_yale/010624_multiview_preprocessed/041824_tasks
 
 _SAVED_PATH = None
 _BEFORE_MODULES = None
+_SHADOWED = {}
 _TRAINER_MODULES = (
     "train",
     "train_echonetdynamic",
@@ -43,13 +44,20 @@ def setUpModule():
     _BEFORE_MODULES = set(sys.modules)
     if SRC not in sys.path:
         sys.path.insert(0, SRC)
+    # Under `unittest discover -s tests`, the test packages `models` and `utils` are already imported under the
+    # trainers' module names; set them aside so the trainers import their own `models.py` and `utils.py`.
+    for name in _TRAINER_MODULES:
+        if name in sys.modules:
+            _SHADOWED[name] = sys.modules.pop(name)
 
 
 def tearDownModule():
     sys.path[:] = _SAVED_PATH
     for name in _TRAINER_MODULES:
-        if name not in _BEFORE_MODULES:
+        if name not in _BEFORE_MODULES or name in _SHADOWED:
             sys.modules.pop(name, None)
+    sys.modules.update(_SHADOWED)
+    _SHADOWED.clear()
 
 
 def _marker_array(path):
