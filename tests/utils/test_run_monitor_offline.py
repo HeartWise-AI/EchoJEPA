@@ -195,6 +195,13 @@ class TestRunMonitorOffline(QuietLogs):
             off.main(argv)
         self.assertEqual((seen["fps"], seen["frames"], seen["temporal_padding"], seen["square"], seen["crop_size"]),
                          (8, FRAMES, "cycle", "resize", CROP))
+        self.assertFalse(seen["fractional_frame_step"])
+        # A run trained with exact-rate clips (encoder v3) is monitored with them.
+        seen.clear()
+        with mock.patch("torch.cuda.is_available", return_value=False), \
+                mock.patch.object(mon, "make_monitor_dataset", side_effect=capture):
+            off.main(self.argv(self.ckpts[4]) + ["--fractional-frame-step"])
+        self.assertTrue(seen["fractional_frame_step"])
 
     def test_wandb_is_off_by_default_and_logs_every_row_when_asked(self):
         fake = AlertingWandb()

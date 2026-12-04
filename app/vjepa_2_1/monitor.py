@@ -711,13 +711,14 @@ class MonitorClips(torch.utils.data.Dataset):
     Items: (clip [C, T, H, W], clip_indices [T] with -1 for black padding, manifest index, ok)."""
 
     def __init__(self, manifest, indices, frames, fps, crop_size, temporal_padding="black", square=None,
-                 normalize=((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))):
+                 normalize=((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)), fractional_frame_step=False):
         from evals.video_classification_frozen.utils import make_transforms
         from src.datasets.video_dataset import VideoDataset
 
         self.videos = VideoDataset(
             data_paths=[manifest], frames_per_clip=frames, dataset_fpcs=[frames], fps=fps, frame_step=None,
             random_clip_sampling=False, allow_clip_overlap=False, temporal_padding=temporal_padding,
+            fractional_frame_step=fractional_frame_step,
             transform=make_transforms(training=False, crop_size=crop_size, normalize=normalize, square=square),
         )
         self.indices = list(indices)
@@ -802,7 +803,7 @@ class FeatureMonitor:
 
     def __init__(self, config, folder, rank, world_size, device, embed_dim, frames, fps, crop_size,
                  patch_size, tubelet_size, temporal_padding="black", square=None, cfgs_mask=None,
-                 dtype=torch.float32, mixed_precision=False, start_step=0):
+                 dtype=torch.float32, mixed_precision=False, start_step=0, fractional_frame_step=False):
         self.cfg = config
         self.folder, self.rank, self.world_size, self.device = folder, rank, world_size, device
         self.embed_dim, self.frames = embed_dim, frames
@@ -826,7 +827,9 @@ class FeatureMonitor:
         self.crop_size, self.patch_size = crop_size, patch_size
         dataset = make_monitor_dataset(
             manifest=config.clips, indices=self.indices, frames=frames, fps=fps, crop_size=crop_size,
-            temporal_padding=temporal_padding, square=square)
+            temporal_padding=temporal_padding, square=square,
+            # The training run's clip sampling (src/datasets/utils/frame_sampling.py), as its probes read clips.
+            fractional_frame_step=fractional_frame_step)
         kwargs = dict(batch_size=config.batch_size, shuffle=False, drop_last=False, num_workers=config.num_workers)
         if config.num_workers > 0:
             kwargs.update(persistent_workers=True, prefetch_factor=2)

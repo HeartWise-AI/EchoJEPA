@@ -106,8 +106,10 @@ step throughout (`cyclic_clip_indices`), so the step across the wrap from the la
 first equals every other step. Training (`random_clip_sampling`) starts at a random phase of the
 loop; evaluation at the first frame. Every position is a real frame with its true source index (no
 `-1`), so every tubelet is a loss target. A clip that `black` fills without padding is read
-identically under all three policies. `cycle` takes whole frame steps only: `VideoDataset` refuses
-it with `fractional_frame_step`. Tests: `tests/datasets/test_temporal_loop.py`.
+identically under all three policies. With `fractional_frame_step` the loop is read at the
+fractional step by the same rule (`cyclic_clip_indices`, the same segment, phase and rounding), and with a whole step
+it gives the same indices as without the option ([frame_sampling.md](frame_sampling.md)). Tests:
+`tests/datasets/test_temporal_loop.py`, `tests/datasets/test_fractional_cycle.py`.
 
 ## What changes for training
 

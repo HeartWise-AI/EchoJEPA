@@ -55,6 +55,9 @@ class VisionTransformerPredictor(nn.Module):
         modality_embedding=True,
         img_temporal_dim_size=None,
         teacher_embed_dim=None,
+        num_view_classes=0,
+        num_acquisition_classes=0,
+        num_kind_classes=0,
         **kwargs
     ):
         super().__init__()
@@ -194,6 +197,43 @@ class VisionTransformerPredictor(nn.Module):
         self.apply(self._init_weights)
         self._rescale_blocks()
 
+        # Predictor-only conditioning (`model.predictor_conditioning`, src/datasets/utils/clip_conditioning.py): one
+        # learned vector per view, acquisition and clip-kind class, plus a last row each for `unknown`, added to every
+        # predictor token of a sample (context and mask tokens), as the modality embedding. Zero at start, so a
+        # conditioned predictor starts as the unconditioned one; created without drawing random numbers, so the
+        # other weights are initialised as without the option. Without the option (0 classes) nothing is created:
+        # the state_dict and the forward pass are those of the unconditioned predictor.
+        self.view_embed = None
+        self.acquisition_embed = None
+        self.kind_embed = None
+        if num_view_classes:
+            self.view_embed = nn.Parameter(torch.zeros(int(num_view_classes) + 1, predictor_embed_dim))
+        if num_acquisition_classes:
+            self.acquisition_embed = nn.Parameter(torch.zeros(int(num_acquisition_classes) + 1, predictor_embed_dim))
+        if num_kind_classes:
+            self.kind_embed = nn.Parameter(torch.zeros(int(num_kind_classes) + 1, predictor_embed_dim))
+
+    def _conditioning(self, B, repeats, ids_by_name, device):
+        """[B * repeats, D]: the summed conditioning embeddings of each sample, `unknown` (the last row) for ids not
+        given."""
+        out = 0
+        for table, name in ((self.view_embed, "view_ids"), (self.acquisition_embed, "acquisition_ids"),
+                            (self.kind_embed, "kind_ids")):
+            ids = ids_by_name.get(name)
+            if table is None:
+                if ids is not None:
+                    raise ValueError(f"{name} given to a predictor without that embedding.")
+                continue
+            if ids is None:
+                ids = torch.full((B,), table.shape[0] - 1, dtype=torch.long, device=device)
+            ids = ids.to(device=device, dtype=torch.long)
+            if ids.shape != (B,):
+                raise ValueError(f"{name} must have shape [{B}], got {tuple(ids.shape)}.")
+            if bool(((ids < 0) | (ids >= table.shape[0])).any()):
+                raise ValueError(f"{name} outside [0, {table.shape[0] - 1}].")
+            out = out + table[ids]
+        return out.repeat(repeats, 1)
+
     def _init_weights(self, m):
         if isinstance(m, nn.Linear):
             trunc_normal_(m.weight, std=self.init_std)
@@ -211,11 +251,14 @@ class VisionTransformerPredictor(nn.Module):
             rescale(layer.attn.proj.weight.data, layer_id + 1)
             rescale(layer.mlp.fc2.weight.data, layer_id + 1)
 
-    def forward(self, x, masks_x, masks_y, mod="video", mask_index=1):
+    def forward(self, x, masks_x, masks_y, mod="video", mask_index=1, view_ids=None, acquisition_ids=None,
+                kind_ids=None):
         """
         :param x: context tokens
         :param masks_x: indices of context tokens in input
         :params masks_y: indices of target tokens in input
+        :params view_ids, acquisition_ids, kind_ids: [B] class ids of the conditioning embeddings (the last id is
+            `unknown`; None: all `unknown`). Only for a predictor built with them.
         """
         assert (masks_x is not None) and (
             masks_y is not None
@@ -226,6 +269,7 @@ class VisionTransformerPredictor(nn.Module):
             masks_y = [masks_y]
 
         B = len(x) // len(masks_x)
+        n_mask_sets = len(masks_x)
 
         x = self.predictor_embed(x)
         _, N_ctxt, D = x.shape
@@ -265,6 +309,12 @@ class VisionTransformerPredictor(nn.Module):
                 x += self.img_mod_embed.repeat(B, 1, 1)
             else:
                 x += self.video_mod_embed.repeat(B, 1, 1)
+
+        ids = {"view_ids": view_ids, "acquisition_ids": acquisition_ids, "kind_ids": kind_ids}
+        if any(t is not None for t in (self.view_embed, self.acquisition_embed, self.kind_embed)):
+            x = x + self._conditioning(B, n_mask_sets, ids, x.device).unsqueeze(1).to(x.dtype)
+        elif any(v is not None for v in ids.values()):
+            raise ValueError("Conditioning ids given to a predictor built without conditioning embeddings.")
 
         for i, blk in enumerate(self.predictor_blocks):
             if self.use_activation_checkpointing:

@@ -245,6 +245,7 @@ def make_videodataset(
     fractional_frame_step=False,
     temporal_padding="black",
     loader_timeout=0,
+    conditioning_labels=None,
 ):
     # Validated before the dataset reads its manifests, so a bad value fails fast.
     timeout = dataloader_timeout(loader_timeout, num_workers)
@@ -265,6 +266,7 @@ def make_videodataset(
         transform=transform,
         fractional_frame_step=fractional_frame_step,
         temporal_padding=temporal_padding,
+        conditioning_labels=conditioning_labels,
     )
 
     log_dir = pathlib.Path(log_dir) if log_dir else None
@@ -346,16 +348,21 @@ class VideoDataset(torch.utils.data.Dataset):
       padding is identical under all three policies, including its random window. Wrap rather than
       ping-pong: an echo loop of one cardiac cycle is cyclic, so after its last frame comes,
       physiologically, its first; playing it backwards would show the heart moving in reverse. A
-      clip that is not a whole number of cycles shows a phase jump at each wrap. Whole frame steps
-      only (not with `fractional_frame_step`).
+      clip that is not a whole number of cycles shows a phase jump at each wrap. With
+      `fractional_frame_step` the loop is read at the fractional step, by the same rule.
 
     A sample that cannot be loaded is replaced, in `__getitem__`, by a random other sample, as
     upstream does; after `max_replacements` replacements that all fail too, `__getitem__` raises
     `RuntimeError` instead of retrying forever.
 
     `fractional_frame_step=True` samples at the exact rate asked for (`fps` or `duration`)
-    instead of a whole frame step (src/datasets/utils/frame_sampling.py); both padding policies
-    apply to its short clips. Off by default, so that runs made before it read the same frames.
+    instead of a whole frame step (src/datasets/utils/frame_sampling.py); every padding policy
+    applies to its short clips. Off by default, so that runs made before it read the same frames.
+
+    `conditioning_labels` (the labels table of `model.predictor_conditioning`,
+    src/datasets/utils/clip_conditioning.py): the sample's label (the manifest's second field otherwise)
+    becomes its int64 [view id, acquisition id], for video and image rows alike, so the mask collator
+    batches the ids with their clips. Off (None) by default.
     """
 
     def __init__(
@@ -377,6 +384,7 @@ class VideoDataset(torch.utils.data.Dataset):
         fractional_frame_step=False,
         temporal_padding="black",
         max_replacements=DEFAULT_MAX_REPLACEMENTS,
+        conditioning_labels=None,
     ):
         if isinstance(data_paths, str):
             data_paths = [data_paths]
@@ -395,9 +403,6 @@ class VideoDataset(torch.utils.data.Dataset):
         self.duration = duration
         self.fps = fps
         self.fractional_frame_step = bool(fractional_frame_step)
-        if self.fractional_frame_step and self.temporal_padding == "cycle":
-            raise ValueError("temporal_padding='cycle' reads whole frame steps only; it cannot be combined with "
-                             "fractional_frame_step.")
 
         # Initialize S3 client lazily per worker (avoid pickling/FD sharing)
         self.s3_client = None
@@ -445,8 +450,22 @@ class VideoDataset(torch.utils.data.Dataset):
         self.samples = samples
         self.labels = labels
 
+        # Per-row (view, acquisition) ids of the predictor conditioning (int16 [N, 2]; None without it).
+        self.conditioning_ids, self.conditioning_summary = None, None
+        if conditioning_labels is not None:
+            from src.datasets.utils.clip_conditioning import label_samples
+
+            self.conditioning_ids, self.conditioning_summary = label_samples(
+                samples, self.num_samples_per_dataset, conditioning_labels)
+
         # Log counts only; never include manifest paths, since they may identify patients.
         logger.info(f"Loaded {len(self.samples)} samples")
+
+    def _label_of(self, index):
+        """The manifest label of a row, or its [view id, acquisition id] (int64) with `conditioning_labels`."""
+        if self.conditioning_ids is not None:
+            return self.conditioning_ids[index].astype(np.int64)
+        return self.labels[index]
 
     def describe(self, index):
         """Safe replacement for printing the filename to avoid exposing sensitive information:
@@ -499,7 +518,7 @@ class VideoDataset(torch.utils.data.Dataset):
         if buffer is None or len(buffer) == 0:
             return None
 
-        label = self.labels[index]
+        label = self._label_of(index)
 
         def split_into_clips(video):
             fpc = frames_per_clip
@@ -537,7 +556,7 @@ class VideoDataset(torch.utils.data.Dataset):
             logger.warning(f"Failed to load image {self.describe(index)}: {type(e).__name__}.")
             return None
 
-        label = self.labels[index]
+        label = self._label_of(index)
         # A still is a static clip: every position shows source frame 0, a real frame (never `-1` padding), so
         # every tubelet is a loss target. int64 like the video clips' indices, so that a batch mixing stills and
         # videos collates.
@@ -789,7 +808,10 @@ class VideoDataset(torch.utils.data.Dataset):
     def _sample_fractional(self, vr, fpc):
         """`_sample_from_vr` with a fractional frame step (`fractional_frame_step`): clips at the exact rate asked
         for. A video too short for a whole clip is filled as `temporal_padding` says: black frames (clip index -1),
-        or under "loop" the clip's own real frames again from its start."""
+        under "loop" the clip's own real frames again from its start, or under "cycle" read from its segment played
+        in a loop at the same fractional step (`cyclic_clip_indices`, the rule of the whole-step sampler: the same
+        segment, a random phase in training and frame 0 in evaluation; with a whole step its indices are those of
+        the whole-step sampler's cycle)."""
         video_fps = None
         if self.duration is not None or self.fps is not None:
             try:
@@ -814,9 +836,20 @@ class VideoDataset(torch.utils.data.Dataset):
             return [], None
 
         all_indices, clip_indices, pad_masks = [], [], []
-        for indices, n_real in frame_sampling.clip_indices(
+        for i, (indices, n_real) in enumerate(frame_sampling.clip_indices(
                 len(vr), fpc, step, num_clips=self.num_clips, random_start=self.random_clip_sampling,
-                allow_clip_overlap=self.allow_clip_overlap):
+                allow_clip_overlap=self.allow_clip_overlap)):
+            if self.temporal_padding == "cycle" and n_real < fpc:
+                # The segment the clip was cut from, as in `_sample_from_vr`: the whole video with overlapping clips
+                # (a short clip starts at frame 0 then), else the clip's own partition.
+                if self.allow_clip_overlap:
+                    segment_start, segment_len = 0, len(vr)
+                else:
+                    partition = len(vr) // self.num_clips
+                    segment_start, segment_len = i * partition, max(1, partition)
+                phase = np.random.randint(segment_len) if self.random_clip_sampling else 0
+                indices = segment_start + cyclic_clip_indices(segment_len, fpc, step, start=phase)
+                n_real = fpc
             pad = np.arange(fpc) >= n_real
             if self.temporal_padding == "loop":
                 indices, pad = loop_clip_indices(indices, n_real), np.zeros(fpc, dtype=bool)

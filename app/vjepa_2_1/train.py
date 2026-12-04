@@ -37,12 +37,15 @@ from app.vjepa_2_1.monitor import (
 )
 from app.vjepa_2_1.transforms import make_transforms
 from app.vjepa_2_1.utils import (
+    CLIP_LENGTHS_KEY,
     CollapseGuard,
     clip_grads_with_norm_,
+    clip_lengths_record,
     AnchorProjector,
     anchor_loss,
     anchor_weight,
     feature_spread,
+    clip_group_weights,
     load_frozen_anchor,
     load_frozen_teacher,
     init_opt,
@@ -51,14 +54,16 @@ from app.vjepa_2_1.utils import (
     load_pretrained_weights,
     masked_l1_loss,
     normalize_nested,
+    predictor_conditioning_kwargs,
     relative_param_distance,
     run_record,
     select_load_path,
     teacher_student_diagnostics,
     token_validity,
+    validate_group_weighting,
 )
 from src.datasets.data_manager import init_data
-from src.datasets.utils import frame_sampling
+from src.datasets.utils import clip_conditioning, frame_sampling
 from src.datasets.video_dataset import (
     DEFAULT_LOADER_TIMEOUT,
     clip_index_stats,
@@ -265,6 +270,9 @@ def main(args, resume_preempt=False):
     init_backbone = cfgs_meta.get("init_backbone", "vjepa21")
     if init_backbone not in ("vjepa21", "echojepa"):
         raise ValueError(f"meta.init_backbone must be vjepa21 or echojepa, got {init_backbone!r}.")
+    # With `model.predictor_conditioning`: `init_checkpoint`'s predictor has no view/acquisition embeddings; load
+    # the rest of it strictly and start the embeddings at zero. Without this key such a checkpoint is refused.
+    init_predictor_conditioning_fresh = bool(cfgs_meta.get("init_predictor_conditioning_fresh", False))
     seed = cfgs_meta.get("seed", _GLOBAL_SEED)
     save_every_freq = cfgs_meta.get("save_every_freq", -1)
     # Extra kept snapshots `e<N>.pth.tar` after these epochs (e.g. early probes), besides `save_every_freq`.
@@ -344,6 +352,15 @@ def main(args, resume_preempt=False):
     levels_predictor = n_output_distillation
     if has_cls_first:
         raise NotImplementedError("Padding-mask alignment assumes the sequence contains no [CLS] token.")
+    # Predictor-only view and acquisition conditioning (encoder v3 ablation, src/datasets/utils/clip_conditioning.py):
+    # learned embeddings added to every predictor token; the encoders never see them. Absent or null: off, and the
+    # model, its checkpoints and the training steps are exactly those of a run without the option.
+    predictor_conditioning = clip_conditioning.from_config(cfgs_model.get("predictor_conditioning"))
+    # Saved in its checkpoints; a resume or cooldown with another setting is refused (clip_conditioning.check_resume).
+    conditioning_record = (None if predictor_conditioning is None
+                           else clip_conditioning.checkpoint_record(predictor_conditioning))
+    if init_predictor_conditioning_fresh and predictor_conditioning is None:
+        raise ValueError("meta.init_predictor_conditioning_fresh needs model.predictor_conditioning.")
 
     # -- DATA
     cfgs_data = args.get("data")
@@ -388,6 +405,8 @@ def main(args, resume_preempt=False):
         img_num_workers = cfgs_img_data.get("num_workers", num_workers)
 
         img_mask = args.get("img_mask", img_mask)
+        if predictor_conditioning is not None:
+            raise NotImplementedError("model.predictor_conditioning does not support image ranks (`img_data`).")
 
     # -- DATA AUGS
     cfgs_data_aug = args.get("data_aug")
@@ -409,6 +428,9 @@ def main(args, resume_preempt=False):
     predict_all = cfgs_loss.get("predict_all", True)
     weight_distance_loss = cfgs_loss.get("weight_distance_loss", False)
     offset_context_loss = cfgs_loss.get("offset_context_loss", False)
+    # How the clip-length groups of a batch share the loss (see `clip_group_weights`): `equal` (upstream, default) or
+    # `samples` (each group by its share of the clips; encoder v3, whose 2-frame stills form their own group).
+    loss_group_weighting = validate_group_weighting(cfgs_loss.get("group_weighting", "equal"))
 
     # -- OPTIMIZATION
     cfgs_opt = args.get("optimization")
@@ -635,6 +657,10 @@ def main(args, resume_preempt=False):
             f.write(json.dumps(current_run_record, sort_keys=True) + "\n")
         logger.info(f"Run record: commit {current_run_record['git_commit']} (dirty: {current_run_record['git_dirty']})")
 
+    # Saved in checkpoints with several distinct clip lengths: their order is the mask-token order, checked at every
+    # resume, cooldown and `init_checkpoint` (check_clip_lengths). None with one clip length (no key, as before).
+    clip_lengths = clip_lengths_record(model_fpcs)
+
     # -- init model
     _model_kwargs = dict(
         uniform_power=uniform_power,
@@ -668,6 +694,7 @@ def main(args, resume_preempt=False):
         interpolate_rope=interpolate_rope,
         modality_embedding=modality_embedding,
         n_output_distillation=n_output_distillation,
+        **predictor_conditioning_kwargs(cfgs_model.get("predictor_conditioning")),
     )
     encoder, predictor = init_video_model(**_model_kwargs)
     target_encoder = copy.deepcopy(encoder)
@@ -700,6 +727,8 @@ def main(args, resume_preempt=False):
                 encoder_key=init_encoder_key,
                 partial_predictor=init_predictor_partial,
                 partial_encoder=(init_backbone == "echojepa"),
+                fresh_predictor_conditioning=init_predictor_conditioning_fresh,
+                clip_lengths=clip_lengths,
             )
         else:
             logger.info(f"Resuming from {load_path}; init_checkpoint {init_checkpoint} not used.")
@@ -718,6 +747,10 @@ def main(args, resume_preempt=False):
         patch_size=patch_size,
         tubelet_size=tubelet_size,
     )
+    # The distinct clip lengths in `dataset_fpcs` order: a clip length's position is its predictor mask token. Upstream
+    # used the position among the clip lengths present in the batch, which shifts when one is absent (e.g. a batch
+    # without a still at the 2-frame still length); with a single clip length both are 0.
+    fpc_order = list(mask_collator.mask_generators)
 
     transform = make_transforms(
         random_horizontal_flip=random_hflip,
@@ -791,7 +824,26 @@ def main(args, resume_preempt=False):
         log_dir=None,
         temporal_padding=temporal_padding,
         loader_timeout=loader_timeout,
+        # Each sample's label becomes its [view id, acquisition id] (only with the option).
+        conditioning_labels=None if predictor_conditioning is None else predictor_conditioning["labels"],
     )
+    conditioning_generator = None
+    if predictor_conditioning is not None:
+        # The drop to `unknown` draws from its own generator, seeded from (seed, rank): the ranks drop different ids,
+        # and no other random stream changes. Not saved: a resumed run draws a new sequence.
+        conditioning_generator = torch.Generator(device=device)
+        conditioning_generator.manual_seed(int(np.random.SeedSequence([int(seed), int(rank)]).generate_state(1)[0]))
+        summary = getattr(unsupervised_loader.dataset, "conditioning_summary", None)
+        if summary is not None:
+            logger.info(f"Predictor conditioning {clip_conditioning.VERSION}, unknown_prob "
+                        f"{predictor_conditioning['unknown_prob']}; per manifest (datasets order): rows, in the "
+                        "labels table, known view, known acquisition, stills:")
+            for m in summary["manifests"]:
+                logger.info(f"  manifest {m['manifest_index']}: {m['rows']}, {m['labelled']}, {m['view_known']}, "
+                            f"{m['acquisition_known']}, {m['stills']}")
+            if rank == 0:
+                _write_json_atomically({**conditioning_record, **summary},
+                                       os.path.join(folder, "predictor_conditioning.json"))
     try:
         _dlen = len(unsupervised_loader)
     except Exception:
@@ -887,6 +939,9 @@ def main(args, resume_preempt=False):
             scaler=scaler,
             is_anneal=is_anneal and not resume_anneal,
             clip_sampling=clip_sampling,
+            predictor_conditioning=conditioning_record,
+            accept_new_labels=bool(predictor_conditioning and predictor_conditioning["accept_new_labels"]),
+            clip_lengths=clip_lengths,
         )
         resuming_training = not is_anneal or resume_anneal
         if anchor_proj is not None:
@@ -912,6 +967,8 @@ def main(args, resume_preempt=False):
             fps=fps, crop_size=crop_size, patch_size=patch_size, tubelet_size=tubelet_size,
             temporal_padding=temporal_padding, square=square, cfgs_mask=cfgs_mask, dtype=dtype,
             mixed_precision=mixed_precision, start_step=start_epoch * ipe,
+            # The run's clip sampling: with fractional steps the monitor clips are read at the exact rate too.
+            fractional_frame_step=fractional_frame_step,
         )
         if rank == 0:
             in_train = count_in_manifests(monitor.paths, dataset_paths)
@@ -936,6 +993,10 @@ def main(args, resume_preempt=False):
                 "wandb_run_id": effective_wandb_run_id,
                 frame_sampling.CHECKPOINT_KEY: clip_sampling,
             }
+            if conditioning_record is not None:  # no key without the option: checkpoints stay as they were.
+                save_dict[clip_conditioning.CHECKPOINT_KEY] = conditioning_record
+            if clip_lengths is not None:  # no key with a single clip length, as before.
+                save_dict[CLIP_LENGTHS_KEY] = clip_lengths
             if anchor_proj is not None:
                 save_dict["anchor_proj"] = anchor_proj.module.state_dict()
             _atomic_torch_save(save_dict, path)
@@ -1063,7 +1124,7 @@ def main(args, resume_preempt=False):
                 mask_meters[fpc].update(bs / batch_size)
 
             def load_clips():
-                all_clips, all_masks_enc, all_masks_pred, all_valid = [], [], [], []
+                all_clips, all_masks_enc, all_masks_pred, all_valid, all_conditioning = [], [], [], [], []
                 valid_frac, padded_frac, unique_frac, recycled_frac, junctions = [], [], [], [], []
                 for fpc_sample in sample:
                     udata, masks_enc, masks_pred = fpc_sample
@@ -1085,14 +1146,21 @@ def main(args, resume_preempt=False):
                     recycled_frac += [stats["recycled_frame_frac"]]
                     junctions += [stats["loop_junctions"]]
                     all_valid += [v.to(device, non_blocking=True)]
+                    if predictor_conditioning is not None:
+                        # `udata[1]`: the labels, here [B, 3] (view, acquisition, kind ids) of each clip.
+                        ids = udata[1]
+                        if not (torch.is_tensor(ids) and ids.dim() == 2 and ids.size(1) == 3):
+                            raise RuntimeError("model.predictor_conditioning: the batch carries no [B, 3] "
+                                               "view/acquisition/kind ids (the loader was built without its labels).")
+                        all_conditioning += [ids.to(device, non_blocking=True)]
                 valid_meter.update(float(torch.cat(valid_frac).mean()))
                 padded_meter.update(float(torch.cat(padded_frac).mean()))
                 unique_meter.update(float(np.concatenate(unique_frac).mean()))
                 recycled_meter.update(float(np.concatenate(recycled_frac).mean()))
                 junction_meter.update(float(np.concatenate(junctions).mean()))
-                return all_clips, all_masks_enc, all_masks_pred, all_valid
+                return all_clips, all_masks_enc, all_masks_pred, all_valid, all_conditioning
 
-            clips, masks_enc, masks_pred, valid = load_clips()
+            clips, masks_enc, masks_pred, valid, conditioning = load_clips()
             data_elapsed_time_ms = (time.time() - itr_start_time) * 1000.0
 
             if wandb_run is not None and epoch == start_epoch:
@@ -1148,8 +1216,18 @@ def main(args, resume_preempt=False):
                         if clips[0].shape[2] == img_temporal_dim_size:
                             modality = "image"
                     z = encoder(clips, masks_enc, gram_mode=False, training_mode=True)
+                    # Each clip length keeps its own mask token whichever clip lengths the batch holds.
+                    mask_indices = [fpc_order.index(c.shape[2]) for c in clips]
+                    cond = {}
+                    if predictor_conditioning is not None:
+                        # Each id is replaced by `unknown` with probability `unknown_prob`, once per step and clip.
+                        cond["conditioning"] = [
+                            clip_conditioning.drop_to_unknown(ids, predictor_conditioning["unknown_prob"],
+                                                              generator=conditioning_generator)
+                            for ids in conditioning
+                        ]
                     z_pred, z_context = predictor(
-                        z, masks_enc, masks_pred, mod=modality
+                        z, masks_enc, masks_pred, mod=modality, mask_indices=mask_indices, **cond
                     )
                     if normalize_predictor:
                         z_pred = normalize_nested(z_pred, embed_dim)
@@ -1158,7 +1236,7 @@ def main(args, resume_preempt=False):
                             z_context = normalize_nested(z_context, embed_dim)
                     return z_pred, z_context, z
 
-                def loss_fn(z, h, masks_to_apply, cls_loss, d_weights, valid):
+                def loss_fn(z, h, masks_to_apply, cls_loss, d_weights, valid, group_weights=None):
                     if cls_loss:
                         h_cls = [hi[:, 0].unsqueeze(1) for hi in h]
                         h = [
@@ -1191,6 +1269,17 @@ def main(args, resume_preempt=False):
                         if d_weights is None:
                             d_weights = [[None] * len(zi) for zi in z]
 
+                        if group_weights is not None:
+                            # `loss.group_weighting: samples`: each clip length's mean over its masks, weighted by
+                            # its share of the batch's clips (weights sum to 1).
+                            loss = 0
+                            for zi, hi, vi, d_i, wi in zip(z, h, v, d_weights, group_weights):
+                                group = 0
+                                for zij, hij, vij, d_ij in zip(zi, hi, vi, d_i):
+                                    group += masked_l1_loss(zij, hij, loss_exp, valid=vij, d_weights=d_ij)
+                                loss += wi * group / len(zi)
+                            return loss
+
                         loss, n = 0, 0
                         for zi, hi, vi, d_i in zip(z, h, v, d_weights):
                             for zij, hij, vij, d_ij in zip(zi, hi, vi, d_i):
@@ -1206,6 +1295,8 @@ def main(args, resume_preempt=False):
                     h = forward_target(clips)
                     z_pred, z_context, z_enc = forward_context(clips)
                     loss = 0
+                    # None (upstream average) unless `loss.group_weighting: samples` with several clip lengths.
+                    gw = clip_group_weights([c.shape[0] for c in clips], loss_group_weighting)
                     loss_pred = loss_fn(
                         z_pred,
                         h,
@@ -1213,6 +1304,7 @@ def main(args, resume_preempt=False):
                         cls_loss=has_cls_first,
                         d_weights=None,
                         valid=valid,
+                        group_weights=gw,
                     )
                     loss += loss_pred
                     loss_context, lambda_value_step = None, 0.0
@@ -1233,6 +1325,7 @@ def main(args, resume_preempt=False):
                             cls_loss=False,
                             d_weights=d_weights,
                             valid=valid,
+                            group_weights=gw,
                         )
                         if lambda_progressive:
                             lambda_value_step = lambda_sched.value(epoch * ipe + itr)
@@ -1262,7 +1355,7 @@ def main(args, resume_preempt=False):
                 extra = {}
                 if log_step and extended_diagnostics:
                     extra = teacher_student_diagnostics(
-                        z_pred, h, masks_pred, valid, embed_dim_encoder, loss_exp
+                        z_pred, h, masks_pred, valid, embed_dim_encoder, loss_exp, group_weights=gw
                     )
 
                 _raise_if_non_finite_loss(loss, device)

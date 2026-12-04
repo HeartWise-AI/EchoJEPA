@@ -47,6 +47,7 @@ def init_data(
     fractional_frame_step=False,    # exact-rate frame steps (src/datasets/utils/frame_sampling.py); off by default
     temporal_padding="black",
     loader_timeout=0,
+    conditioning_labels=None,       # per-sample view/acquisition ids (src/datasets/utils/clip_conditioning.py)
 ):
     # Only VideoDataset implements a temporal-padding choice (docs/temporal_padding.md); every other
     # dataset keeps its own behaviour, so asking it to loop is an error rather than silently ignored.
@@ -59,6 +60,8 @@ def init_data(
     # The same for the loader timeout (seconds without any batch before the DataLoader raises; 0 waits forever).
     if loader_timeout != 0 and data.lower() != "videodataset":
         raise ValueError(f"loader_timeout={loader_timeout!r} is only supported by VideoDataset, not {data!r}.")
+    if conditioning_labels is not None and data.lower() != "videodataset":
+        raise ValueError(f"conditioning_labels are only supported by VideoDataset, not {data!r}.")
 
     if data.lower() == "imagenet":
         from src.datasets.imagenet1k import make_imagenet1k
@@ -111,6 +114,7 @@ def init_data(
             fractional_frame_step=fractional_frame_step,
             temporal_padding=temporal_padding,
             loader_timeout=loader_timeout,
+            conditioning_labels=conditioning_labels,
         )
 
     elif data.lower() == "videogroupdataset":  

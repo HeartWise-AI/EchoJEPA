@@ -18,6 +18,9 @@ probe cohort: one study per patient, a predicted view per clip, study-level visu
     clip list is then shuffled once (so the monitor's first 1,024 / 256 clips, used for LiDAR / token rank, are a
     random subset);
   - the probe split is by patient: half the patients `fit`, half `score`.
+  - `--view-parents`: every view label is merged to its parent class first (the 20 classes the s5 view classifier is
+    deployed at, src/datasets/utils/clip_conditioning.py: PSAX_MID -> PSAX, ...), so the monitor's view probe
+    scores those 20 classes whichever classifier gave the labels; `--ef-views` and `--exclude-views` name parents.
 
 Every choice is a sort on sha256(seed, key), so a missing file changes only its own patient's picks.
 
@@ -220,6 +223,15 @@ def build(args):
         inputs["views"]["column"] = args.views_column
         df["view"] = df.video_path.map(vw.set_index("video_path")[args.views_column])
     df["view"] = df.view.astype("string").str.strip().replace("", pd.NA)
+    if args.view_parents:
+        from src.datasets.utils import clip_conditioning as cc
+
+        names = df.view.dropna().unique()
+        try:
+            parent = {n: (cc.VIEWS + (pd.NA,))[cc.view_id(n)] for n in names}
+        except cc.ConditioningError as e:
+            raise SystemExit(f"--view-parents: {e}")
+        df["view"] = df.view.map(parent).astype("string")
 
     targets = read_csv(args.targets, ["study_id", args.ef_column])
     record("targets", args.targets, len(targets))
@@ -314,7 +326,8 @@ def build(args):
             "inputs": inputs,
             "parameters": {"seed": args.seed, "clips": args.clips, "clips_per_patient": args.clips_per_patient,
                            "ef_views": ef_views, "exclude_views": exclude_views, "max_year": args.max_year,
-                           "train_label": args.train_label, "existence_check": "regular non-empty file"},
+                           "train_label": args.train_label, "existence_check": "regular non-empty file",
+                           "view_parents": bool(args.view_parents)},
             "waterfall": waterfall, "counts": counts, "monitor_check": check, "outputs": outputs,
         }
         with open(os.path.join(tmp, MANIFEST_FILE), "w") as f:
@@ -364,6 +377,8 @@ def parse_args(argv=None):
                                        "'' for none)")
     p.add_argument("--views", help="new view labels (video_path + --views-column) replacing the table's view")
     p.add_argument("--views-column", default="view")
+    p.add_argument("--view-parents", action="store_true",
+                   help="merge every view label to its parent class (the 20 classes s5 is deployed at)")
     p.add_argument("--drop-list", action="append", help="name=csv with an avi_path or video_path column")
     p.add_argument("--max-year", type=int, help="drop clips whose year folder is after this (e.g. 2024)")
     p.add_argument("--ef-views", default="A4C,A2C", help="views that carry the study EF (comma separated)")

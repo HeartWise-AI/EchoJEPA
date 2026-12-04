@@ -97,18 +97,27 @@ class PredictorMultiSeqWrapper(nn.Module):
         super().__init__()
         self.backbone = backbone
 
-    def forward(self, x, masks_x, masks_y, mod="video"):
+    def forward(self, x, masks_x, masks_y, mod="video", mask_indices=None, conditioning=None):
         """
         :param x: [list] List of encoder outputs for different seq lengths
         :param masks_x: [list] List of encoder masks
         :param masks_y: [list] List of predictor masks
+        :param mask_indices: [list] mask-token index of each clip length (None: its position in `x`, as upstream).
+            Upstream's position depends on which clip lengths a batch happens to hold; the trainer passes the clip
+            length's position among the distinct `data.dataset_fpcs`, so a clip length always uses the same token.
+        :param conditioning: [list] per clip length, long [B, 3] (view, acquisition, kind ids) of each clip, for a
+            predictor with conditioning embeddings (`model.predictor_conditioning`); None: not used.
         """
         n = 0
         outs_pred = [[] for _ in x]
         outs_context = [[] for _ in x]
         for i, (x_fpc, mx_fpc, my_fpc) in enumerate(zip(x, masks_x, masks_y)):
+            mask_index = i if mask_indices is None else mask_indices[i]
+            ids = {} if conditioning is None else {"view_ids": conditioning[i][:, 0],
+                                                   "acquisition_ids": conditioning[i][:, 1],
+                                                   "kind_ids": conditioning[i][:, 2]}
             for xij, mx, my in zip(x_fpc, mx_fpc, my_fpc):
-                x_pred, x_context = self.backbone(xij, mx, my, mask_index=i, mod=mod)
+                x_pred, x_context = self.backbone(xij, mx, my, mask_index=mask_index, mod=mod, **ids)
                 outs_pred[i] += [x_pred]
                 outs_context[i] += [x_context]
                 n += 1

@@ -1,0 +1,252 @@
+# configs/train_2_1/vitb16/pretrain-v3-scratch-od4-16f-12fps-viewbal-stills2f.yaml
+#
+# Encoder v3, PRETRAINING (docs/encoder_v3.md): the v2 stills10 recipe
+# (pretrain-v2-scratch-od4-16f-8fps-lr2e-4-stills10.yaml: optimisation, masks, model, loss, diagnostics) with
+#   - the video clips in ten view-family manifests, weighted by their natural (s5 clip count) shares,
+#   - stills (10% of the samples) as 2-frame static clips: one tubelet, their own manifest and clip length,
+#   - 16 frames at an exact 12 fps (fractional frame steps), with v2's `cycle` padding.
+# The predictor-conditioning arm is pretrain-v3-scratch-od4-16f-12fps-viewbal-stills2f-predtok.yaml
+# (this config + `model.predictor_conditioning`).
+# Random initialization; n_output_distillation 4 (deep supervision on encoder blocks 3, 6, 9 and 12).
+# LR 2.0e-4; global batch 256 (64 x 4 GPUs; 2 x 128 runs the same arm: docs/encoder_v3.md).
+#
+# Schedule: 400 x 400 = 160,000 steps (warmup 4,000, context-loss ramp 2,000-4,000), then
+# cooldown-v3-scratch-od4-16f-12fps-viewbal-stills2f.yaml (6,000 steps) from the checkpoint chosen on
+# validation. LR, weight decay and EMA are constant after warmup and the warmup and ramp are absolute steps, so no
+# schedule depends on the planned length: stop at any saved checkpoint, or keep going past 160,000 by raising
+# `optimization.epochs` and resuming (docs/encoder_v3.md, "Training length").
+#
+# Checks: diagnostics.csv every 10 steps (W&B or not), the collapse guard (stops the run and
+# writes collapse_stop.json), run_record.jsonl (commit, config, manifest checksums, clip sampling, stills).
+# Monitor: every 1,000 updates, label-free feature metrics and a cheap EF/view probe on a fixed
+# clip set, read at the training clip sampling (12 fps, fractional steps).
+# Checkpoints: latest.pth.tar every epoch (400 steps), e<N>.pth.tar every 2,000 steps for
+# validation-probe selection.
+
+app: vjepa_2_1
+nodes: 1
+tasks_per_node: 4          # GPUs.
+cpus_per_task: 32
+mem_per_gpu: 44G
+folder: /your_folder/pretrain/v3-scratch-od4-16f-12fps-viewbal-stills2f
+
+data:
+  # Frozen held-out patient list; the trainer refuses to start if a manifest overlaps it.
+  exclusion_list: /your_exclusion/exclusion_patients.csv
+  dataset_type: VideoDataset
+  # The ten view-family manifests of `data/retrain_manifests.py build --families
+  # configs/data/pretrain_view_families_v2.yaml`, then the stills manifest (data/retrain_stills.py build).
+  # `datasets`, `datasets_weights`, `dataset_fpcs` and `stills` are written by the resolve step (docs/encoder_v3.md
+  # steps 2 and 4): `retrain_stills.py snippet --still-frames 2` over a video snippet whose family weights are their
+  # NATURAL shares (each family's s5 clip count; no square root, no cap), scaled to 0.9 next to the stills' 0.1. The
+  # family weights below are PLACEHOLDERS (equal shares) that the resolve step replaces. With `datasets_weights` the
+  # loader draws samples with replacement (DistributedWeightedSampler).
+  datasets:
+  - /your_manifests/train_plax.csv
+  - /your_manifests/train_psax.csv
+  - /your_manifests/train_apical_4c.csv
+  - /your_manifests/train_apical_5c.csv
+  - /your_manifests/train_apical_2c.csv
+  - /your_manifests/train_apical_3c.csv
+  - /your_manifests/train_rv_inflow.csv
+  - /your_manifests/train_subcostal.csv
+  - /your_manifests/train_suprasternal.csv
+  - /your_manifests/train_other.csv
+  - /your_stills/stills.csv
+  datasets_weights:
+  - 0.09
+  - 0.09
+  - 0.09
+  - 0.09
+  - 0.09
+  - 0.09
+  - 0.09
+  - 0.09
+  - 0.09
+  - 0.09
+  - 0.1
+  batch_size: 64           # per GPU.
+  crop_size: 224
+  patch_size: 16
+  # 16 frames per video clip; a still is a 2-frame static clip (one tubelet: a 1 x 14 x 14 token grid, masked in
+  # space only), read from its PNG (`VideoDataset.get_item_image`); no frame rate applies to it.
+  dataset_fpcs:
+  - 16
+  - 16
+  - 16
+  - 16
+  - 16
+  - 16
+  - 16
+  - 16
+  - 16
+  - 16
+  - 2
+  # Checked at start (src/datasets/utils/stills_check.py): `manifest` is one of `datasets`, its weight share
+  # equals `share`, its `dataset_fpcs` entry equals `frames`, the folder's MANIFEST.json and files are unchanged,
+  # every still has an allowed vendor, is not flagged by the OCR PHI samples, is in the train split, before 2025,
+  # and not of an excluded or monitor patient. Image rows in any other manifest are refused.
+  stills:
+    manifest: /your_stills/stills.csv
+    share: 0.1              # as v2.
+    vendors:                # passed the per-vendor stills PHI OCR check; must equal the manifest's allow-list.
+    - your_passed_vendors   # one entry per passed vendor of the private policy ($ECHOJEPA_STILLS_VENDOR_POLICY).
+    frames: 2               # = tubelet_size: one tubelet per still (v2: as long as the videos, key absent).
+  # Exact-rate clips (docs/frame_sampling.md): 16 frames at 12 fps whatever the native rate (step = native fps / 12,
+  # never below 1), so a clip covers 1.33 s. As v2, a video too short for the clip is played in a loop at the same
+  # (here fractional) step (`cycle`, docs/temporal_padding.md): every frame is real and a loss target.
+  fps: 12
+  fractional_frame_step: true
+  temporal_padding: cycle
+  tubelet_size: 2
+  num_workers: 16
+  persistent_workers: true
+  in_order: false
+  pin_mem: true
+  # `loader_timeout` is not set: the trainer default (900 s) is the production value.
+
+data_aug:
+  auto_augment: false
+  motion_shift: false
+  random_horizontal_flip: false
+  random_resize_aspect_ratio:
+  - 0.9
+  - 1.1
+  random_resize_scale:
+  - 0.5
+  - 1.0
+  reprob: 0.0
+  square: resize            # frames resized to a square, then cropped (published EchoJEPA preprocessing).
+  # Probes and token caches of this encoder must use the same square: resize, fps: 12 with
+  # fractional_frame_step: true and temporal_padding: cycle.
+
+loss:
+  loss_exp: 1.0
+  predict_all: true
+  shift_by_n: 0
+  weight_distance_loss: true
+  offset_context_loss: false
+  # The 2-frame stills form their own clip-length group: `samples` weighs each group by its share of the
+  # batch's clips (stills ~10% of the loss, as in v2). Upstream's `equal` would give the stills group as
+  # much weight as all the videos (about half the loss).
+  group_weighting: samples
+
+mask:
+- aspect_ratio:
+  - 0.75
+  - 1.5
+  full_complement: false
+  max_keep: null
+  max_temporal_keep: 1.0
+  num_blocks: 8
+  spatial_scale:
+  - 0.15
+  - 0.15
+  temporal_scale:
+  - 1.0
+  - 1.0
+- aspect_ratio:
+  - 0.75
+  - 1.5
+  full_complement: false
+  max_keep: null
+  max_temporal_keep: 1.0
+  num_blocks: 2
+  spatial_scale:
+  - 0.7
+  - 0.7
+  temporal_scale:
+  - 1.0
+  - 1.0
+
+meta:
+  # Private W&B: replace both placeholders; the trainer refuses to start with them.
+  wandb_project: your_private_wandb_project
+  wandb_entity: your_wandb_entity
+  wandb_run_name: pretrain-v3-scratch-od4-16f-12fps-viewbal-stills2f
+  num_log_videos: 0         # no input clips are uploaded.
+  dtype: bfloat16
+  eval_freq: 100
+  load_checkpoint: true     # resume from `latest.pth.tar` when present.
+  read_checkpoint: null
+  init_checkpoint: null
+  save_every_freq: 5        # e<N>.pth.tar every 5 epochs = 2,000 steps (1.65 GB each).
+  seed: 239
+  use_sdpa: true
+
+diagnostics:
+  local_log: true           # diagnostics.csv in the run folder.
+  run_record: true          # run_record.jsonl in the run folder, one line per (re)start.
+  collapse_guard:           # judged on the deepest distilled level; see CollapseGuard.
+    enabled: true
+    # Random init starts near collapse: the guard waits until the encoder has left the
+    # random-init phase.
+    start_step: 6000
+    max_clip_cosine: 0.9    # mean cosine between different clips.
+    min_effective_rank: 16.0  # of at most 63 at 64 clips per GPU; about the random-init level.
+    min_rank_frac_of_peak: 0.5  # a fall below half of the running peak.
+    patience: 50            # consecutive checks, one every 10 steps: 500 steps.
+    warn_after: 10          # W&B alert (WARN) after 100 steps of bad checks; ERROR alert at the stop.
+  # Feature monitor (app/vjepa_2_1/monitor.py). Every `every_steps` updates the teacher encodes one
+  # fixed clip set as the frozen probes see it (eval mode, centre crop, last layer) and logs monitor/*
+  # to W&B and monitor.csv: RankMe, alpha-ReQ, eigenvalue shares, mean cosine, uniformity, LiDAR
+  # (student, masked views), token rank, drift from the previous evaluation, and with `labels` a kNN and
+  # ridge EF / view probe. A TREND MONITOR on training-split patients, never a reported result: the
+  # decision stays with the frozen attentive probe on saved checkpoints. Decoding dominates the time
+  # of an evaluation. `enabled: false` turns it off.
+  monitor:
+    enabled: true
+    clips: /your_monitor/monitor_clips.csv     # `<path> <label>` lines as the training manifest; ~4,096 clips.
+    labels: /your_monitor/monitor_labels.csv   # CSV path,split(fit|score),ef,view[,patient_id]; null: no probe.
+    every_steps: 1000         # every second evaluation matches an e<N>.pth.tar checkpoint (every 2,000).
+    at_start: true            # also before the first update: the starting point of the run.
+    batch_size: 32            # clips per GPU.
+    num_workers: 4
+    lidar_clips: 1024         # LiDAR on the first 1,024 clips x 8 masked views (0: off).
+    lidar_views: 8
+    token_rank_clips: 256     # token effective rank on the first 256 clips (0: off).
+    knn_k: 20
+    plateau:                  # a notice (monitor/plateau = 1, one W&B alert), never a stop.
+      metrics: [rankme, probe/ef_ridge_mae]
+      window: 5               # evaluations, i.e. 5,000 updates.
+      min_rel_improvement: 0.01
+
+model:
+  model_name: vit_base
+  pred_depth: 12
+  pred_embed_dim: 384
+  pred_num_heads: 12
+  n_output_distillation: 4
+  has_cls_first: false
+  img_temporal_dim_size: 1
+  interpolate_rope: true
+  modality_embedding: true
+  n_registers: 0
+  n_registers_predictor: 0
+  normalize_predictor: false
+  uniform_power: true
+  use_activation_checkpointing: true
+  use_mask_tokens: true
+  use_rope: true
+  zero_init_mask_tokens: true
+  lambda_value_vid: 0.5
+  lambda_progressive: true
+  lambda_start_iter: 2000
+  lambda_end_iter: 4000
+
+optimization:
+  is_anneal: false
+  ipe: 400
+  ipe_scale: 1.25
+  ema:
+  - 0.99925
+  - 0.99925
+  weight_decay: 0.04
+  final_weight_decay: 0.04
+  clip_grad: null           # as upstream and production.
+  # `final_lr` == `lr` holds the LR constant after warmup; the decay is in cooldown.
+  start_lr: 1.0e-5
+  lr: 2.0e-4
+  final_lr: 2.0e-4
+  warmup: 10                # epochs = 4,000 steps.
+  epochs: 400               # x ipe 400 = 160,000 steps; raise it and resume to keep going.

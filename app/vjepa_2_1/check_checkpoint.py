@@ -33,11 +33,14 @@ import yaml
 
 from app.vjepa_2_1.models.utils.masks_dist import compute_mask_distance
 from app.vjepa_2_1.utils import (
+    clip_lengths_record,
     init_video_model,
     load_pretrained_weights,
     masked_l1_loss,
     normalize_and_concat,
     normalize_nested,
+    predictor_conditioning_keys,
+    predictor_conditioning_kwargs,
     token_validity,
 )
 from src.masks.multiseq_multiblock3d import MaskCollator
@@ -101,6 +104,9 @@ def model_kwargs(cfg):
         interpolate_rope=cfgs_model.get("interpolate_rope", False),
         modality_embedding=cfgs_model.get("modality_embedding", False),
         n_output_distillation=cfgs_model.get("n_output_distillation", 4),
+        # Predictor-only view / acquisition / kind embeddings (`model.predictor_conditioning`); a forward without ids
+        # uses their `unknown` rows.
+        **predictor_conditioning_kwargs(cfgs_model.get("predictor_conditioning")),
     )
 
 
@@ -140,7 +146,7 @@ def count_parameters(model):
     }
 
 
-def loss_fn(z, h, masks_to_apply, loss_exp, cls_loss, d_weights, valid):
+def loss_fn(z, h, masks_to_apply, loss_exp, cls_loss, d_weights, valid, group_weights=None):
     """Match `train.py`'s training loss, using the provided `loss_exp`. Keep this in sync with the trainer,
     since tests compare the two. `valid` identifies tokens that contain at least some real video data,
     rather than tokens made entirely from padded frames."""
@@ -158,6 +164,14 @@ def loss_fn(z, h, masks_to_apply, loss_exp, cls_loss, d_weights, valid):
     v = [apply_masks(vi, mi, concat=False) for vi, mi in zip(valid, masks_to_apply)]
     if d_weights is None:
         d_weights = [[None] * len(zi) for zi in z]
+    if group_weights is not None:  # `loss.group_weighting: samples` with several clip lengths
+        loss = 0
+        for zi, hi, vi, d_i, wi in zip(z, h, v, d_weights, group_weights):
+            group = 0
+            for zij, hij, vij, d_ij in zip(zi, hi, vi, d_i):
+                group += masked_l1_loss(zij, hij, loss_exp, valid=vij, d_weights=d_ij)
+            loss += wi * group / len(zi)
+        return loss
     loss, n = 0, 0
     for zi, hi, vi, d_i in zip(z, h, v, d_weights):
         for zij, hij, vij, d_ij in zip(zi, hi, vi, d_i):
@@ -170,8 +184,8 @@ def masked_forward(cfg, encoder, predictor, target_encoder, seed=0, batch_size=2
     """Run one training forward pass on deterministic random clips in float32 on CPU (as in `train.py`).
     Reproduce `train.py`'s masks, target/context/predictor forward passes, prediction loss, and optional
     final-weight context loss.
-    `seed` fixes the clips and the masks, so repeated runs report the same numbers. Use at least 2 clips
-    to avoid mask-distance squeezing.
+    `seed` fixes the clips and the masks, so repeated runs report the same numbers. One clip length (the longest
+    of `dataset_fpcs`), so `loss.group_weighting` does not apply.
     """
     # Read relevant config values.
     data, cfgs_model, cfgs_loss = cfg["data"], cfg["model"], cfg["loss"]
@@ -258,6 +272,8 @@ def check(cfg, checkpoint_path, expected_sha256=None, forward=False):
         # Older PyTorch versions may unpickle arbitrary objects when loading checkpoints.
         return report
 
+    if cfg["meta"].get("init_predictor_conditioning_fresh") and cfg["model"].get("predictor_conditioning") is None:
+        raise ValueError("meta.init_predictor_conditioning_fresh needs model.predictor_conditioning.")
     # Build models from the config.
     encoder, predictor, target_encoder = build_models(cfg)
     report["parameters"] = {"encoder": count_parameters(encoder), "predictor": count_parameters(predictor)}
@@ -285,6 +301,12 @@ def check(cfg, checkpoint_path, expected_sha256=None, forward=False):
             continue
         report["models"][name] = {"source": key, **compare_state(model, checkpoint[key])}
     del checkpoint
+    fresh_conditioning = bool(cfg["meta"].get("init_predictor_conditioning_fresh", False))
+    if fresh_conditioning and report["models"]["predictor"].get("source") is not None:
+        # The conditioning embeddings a fresh start keeps at zero are not missing from the source.
+        fresh = set(predictor_conditioning_keys(predictor))
+        report["models"]["predictor"]["missing"] = [k for k in report["models"]["predictor"]["missing"]
+                                                    if k not in fresh]
 
     keys_match = all(
         m["source"] is not None and not (m["missing"] or m["unexpected"] or m["mismatched"])
@@ -294,9 +316,14 @@ def check(cfg, checkpoint_path, expected_sha256=None, forward=False):
     # Test the real initialization path, not an approximate imitation of it.
     if keys_match:
         try:
-            load_pretrained_weights(checkpoint_path, encoder, predictor, target_encoder)
+            # As the trainer's `meta.init_checkpoint` load: an unconditioned predictor into a conditioned config only
+            # with `meta.init_predictor_conditioning_fresh`, and the clip-length order checked.
+            load_pretrained_weights(
+                checkpoint_path, encoder, predictor, target_encoder,
+                fresh_predictor_conditioning=fresh_conditioning,
+                clip_lengths=clip_lengths_record(cfg["data"]["dataset_fpcs"]))
             report["strict_load"] = "ok"
-        except (KeyError, RuntimeError) as e:
+        except (KeyError, RuntimeError, ValueError) as e:
             report["strict_load"] = f"failed: {e}"
 
     # If run `--forward`, make a fake video to test the backbone.

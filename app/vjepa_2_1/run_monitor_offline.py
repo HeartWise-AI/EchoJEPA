@@ -7,8 +7,9 @@ The same `FeatureMonitor` computation as inside the trainer (teacher = `target_e
 calibrate the monitor on a finished run against its frozen-probe results. Drift and CKA are measured between
 consecutive checkpoints of the list (in step order).
 
-The clip preprocessing is given explicitly (`--fps`, `--frames`, `--temporal-padding`, `--square`): evaluate a run
-with ITS training preprocessing (the archive production runs: fps 8, 16 frames, black padding, no square). The model
+The clip preprocessing is given explicitly (`--fps`, `--frames`, `--temporal-padding`, `--square`, and
+`--fractional-frame-step` for a run trained with exact-rate clips): evaluate a run with ITS training preprocessing
+(the archive production runs: fps 8, 16 frames, black padding, no square). The model
 is rebuilt from the run's training config (`--config`: model, patch/tubelet/crop, masks, dtype); the checkpoint
 must load strictly into it (`encoder` and `target_encoder`, `module.` prefix removed; the predictor is not needed).
 
@@ -269,8 +270,10 @@ def run(args):
     data, data_aug = cfg["data"], cfg.get("data_aug") or {}
     square = SQUARE_CHOICES[args.square]
     trained_with = {"fps": data.get("fps"), "frames": max(data["dataset_fpcs"]),
-                    "temporal_padding": data.get("temporal_padding", "black"), "square": data_aug.get("square")}
-    given = {"fps": args.fps, "frames": args.frames, "temporal_padding": args.temporal_padding, "square": square}
+                    "temporal_padding": data.get("temporal_padding", "black"), "square": data_aug.get("square"),
+                    "fractional_frame_step": bool(data.get("fractional_frame_step", False))}
+    given = {"fps": args.fps, "frames": args.frames, "temporal_padding": args.temporal_padding, "square": square,
+             "fractional_frame_step": args.fractional_frame_step}
     differ = {k: (given[k], trained_with[k]) for k in given if given[k] != trained_with[k]}
     if differ and rank == 0:
         logger.warning(f"Preprocessing differs from the training config (given, config): {differ}")
@@ -289,7 +292,7 @@ def run(args):
         monitor_cfg, out, rank, world_size, device, embed_dim=embed_dim, frames=args.frames, fps=args.fps,
         crop_size=crop_size, patch_size=data["patch_size"], tubelet_size=data["tubelet_size"],
         temporal_padding=args.temporal_padding, square=square, cfgs_mask=cfg["mask"], dtype=dtype,
-        mixed_precision=mixed_precision)
+        mixed_precision=mixed_precision, fractional_frame_step=args.fractional_frame_step)
     sha = monitor.clips_sha256
     results_path = os.path.join(out, RESULTS_FILE)
 
@@ -363,6 +366,9 @@ def parse_args(argv=None):
     p.add_argument("--frames", type=int, required=True)
     p.add_argument("--temporal-padding", choices=TEMPORAL_PADDING_POLICIES, required=True)
     p.add_argument("--square", choices=sorted(SQUARE_CHOICES), required=True)
+    p.add_argument("--fractional-frame-step", action="store_true",
+                   help="exact-rate clips (src/datasets/utils/frame_sampling.py), for a run trained with "
+                        "`data.fractional_frame_step: true`")
     p.add_argument("--batch-size", type=int, default=32, help="clips per GPU")
     p.add_argument("--num-workers", type=int, default=8)
     p.add_argument("--lidar-clips", type=int, default=1024)
