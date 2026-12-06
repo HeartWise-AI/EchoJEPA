@@ -8,6 +8,8 @@ import os
 
 import torch
 
+from src.utils.checkpoint_loader import load_weights
+
 VJEPA_BASE_URL = "https://dl.fbaipublicfiles.com/vjepa2"
 
 # for testing
@@ -49,7 +51,7 @@ def _load_pretrained_state_dict(model_file):
                 f"{cached_file} does not match the pinned sha256 for {model_file}.pt; delete it and retry"
             )
         f.seek(0)
-        return torch.load(f, map_location="cpu", weights_only=True)
+        return load_weights(f, map_location="cpu")
 
 
 def _clean_backbone_key(state_dict):

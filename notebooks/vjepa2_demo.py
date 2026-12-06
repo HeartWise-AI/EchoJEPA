@@ -17,6 +17,7 @@ import src.datasets.utils.video.transforms as video_transforms
 import src.datasets.utils.video.volume_transforms as volume_transforms
 from src.models.attentive_pooler import AttentiveClassifier
 from src.models.vision_transformer import vit_giant_xformers_rope
+from src.utils.checkpoint_loader import load_weights
 
 IMAGENET_DEFAULT_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_DEFAULT_STD = (0.229, 0.224, 0.225)
@@ -25,7 +26,8 @@ IMAGENET_DEFAULT_STD = (0.229, 0.224, 0.225)
 def load_pretrained_vjepa_pt_weights(model, pretrained_weights):
     # Load weights of the VJEPA2 encoder
     # The PyTorch state_dict is already preprocessed to have the right key names
-    pretrained_dict = torch.load(pretrained_weights, weights_only=True, map_location="cpu")["encoder"]
+    with open(pretrained_weights, "rb") as f:
+        pretrained_dict = load_weights(f, map_location="cpu")["encoder"]
     pretrained_dict = {k.replace("module.", ""): v for k, v in pretrained_dict.items()}
     pretrained_dict = {k.replace("backbone.", ""): v for k, v in pretrained_dict.items()}
     msg = model.load_state_dict(pretrained_dict, strict=False)
@@ -35,7 +37,8 @@ def load_pretrained_vjepa_pt_weights(model, pretrained_weights):
 def load_pretrained_vjepa_classifier_weights(model, pretrained_weights):
     # Load weights of the VJEPA2 classifier
     # The PyTorch state_dict is already preprocessed to have the right key names
-    pretrained_dict = torch.load(pretrained_weights, weights_only=True, map_location="cpu")["classifiers"][0]
+    with open(pretrained_weights, "rb") as f:
+        pretrained_dict = load_weights(f, map_location="cpu")["classifiers"][0]
     pretrained_dict = {k.replace("module.", ""): v for k, v in pretrained_dict.items()}
     msg = model.load_state_dict(pretrained_dict, strict=False)
     print("Pretrained weights found at {} and loaded with msg: {}".format(pretrained_weights, msg))
