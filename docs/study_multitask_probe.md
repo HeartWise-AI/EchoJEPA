@@ -236,7 +236,10 @@ the cleaned DeepECHO report export with the report labels v2 (`df_report_2006_20
 by [`data/derive_report_labels.py`](../data/derive_report_labels.py)), links them to studies through the PACS index
 (accession number to StudyInstanceUID, as `link_ef_labels.py` does) and joins them onto the issue #6
 `videos.csv`, giving `videos_with_targets.csv`, the manifest the probe reads, and `targets_info.json`,
-every target's task, units and distribution per split. An export without the v2 label columns is refused.
+every target's task, units and distribution per split. The outputs are published as one build: staged, then moved
+into place with `targets_info.json` last, recording the sha256 of the CSVs it describes; a failed build leaves the
+previous outputs untouched, and a lock file refuses a second build into the same folder. An export without the v2
+label columns is refused.
 Targets built before the v2 labels had a binary `pericardial_effusion` derived from the pericardium text; this
 version cannot rebuild them (that rule is in the git history), and `pericardial_effusion` is now a 3-class target.
 

@@ -26,11 +26,20 @@ that rule is in the git history.
 Writes `study_targets.csv` (one row per linked study), `videos_with_targets.csv` (with
 `--videos`) and `targets_info.json` (every target's task, rule, units and distribution per
 split). The outputs hold study identifiers: keep them outside the repository.
+
+The outputs are one build: they are written to a staging folder inside `--out-dir` and only then moved into place,
+`targets_info.json` last, with the sha256 of the CSVs it belongs to. A build that stops early leaves the previous
+outputs as they were; one that stops while moving leaves no `targets_info.json`, so an incomplete set is visible.
+A lock file in `--out-dir` refuses a second build into the same folder while one is running.
 """
 
 import argparse
+import contextlib
+import hashlib
 import json
 import os
+import shutil
+import tempfile
 
 import numpy as np
 import pandas as pd
@@ -358,10 +367,68 @@ def link_studies(reports, pacs, args):
     return linked
 
 
+OUTPUTS = ("study_targets.csv", "videos_with_targets.csv")    # CSVs of one build; targets_info.json describes them.
+INFO = "targets_info.json"
+LOCK = ".make_study_targets.lock"
+
+
+@contextlib.contextmanager
+def build_lock(out_dir):
+    """Hold `out_dir`'s lock for one build; refuse when another build holds it."""
+    path = os.path.join(out_dir, LOCK)
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        raise RuntimeError(f"another build is writing to {out_dir} ({LOCK} exists); if none is running, "
+                           f"delete {path} and run again.") from None
+    try:
+        os.write(fd, f"{os.getpid()}\n".encode())
+        os.close(fd)
+        yield
+    finally:
+        os.remove(path)
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def publish(stage, out_dir, info):
+    """Move a staged build into `out_dir`: the old `targets_info.json` goes first and the new one comes last, with the
+    CSVs' checksums, so the folder never pairs one build's description with another build's tables. A CSV the build
+    did not write (`videos_with_targets.csv` without `--videos`) is removed rather than left from an earlier build."""
+    written = [name for name in OUTPUTS if os.path.exists(os.path.join(stage, name))]
+    info["files"] = {name: sha256(os.path.join(stage, name)) for name in written}
+    with open(os.path.join(stage, INFO), "w") as f:
+        json.dump(info, f, indent=2)
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(os.path.join(out_dir, INFO))
+    for name in OUTPUTS:
+        if name in written:
+            os.replace(os.path.join(stage, name), os.path.join(out_dir, name))
+        elif os.path.exists(os.path.join(out_dir, name)):
+            os.remove(os.path.join(out_dir, name))
+            print(f"[write]  removed {name} of an earlier build (this build has no --videos).")
+    os.replace(os.path.join(stage, INFO), os.path.join(out_dir, INFO))
+
+
 def main(argv=None):
     args = parse_args(argv)
     ensure_outside_repo(args.out_dir, "--out-dir")
     os.makedirs(args.out_dir, exist_ok=True)
+    with build_lock(args.out_dir):
+        stage = tempfile.mkdtemp(prefix=".staging-", dir=args.out_dir)
+        try:
+            build(args, stage)
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+
+
+def build(args, stage):
     reports = read_reports(args.reports, args)
     pacs = pd.read_csv(args.pacs, dtype=str, usecols=[args.pacs_accession_col, args.pacs_study_col, args.pacs_patient_col])
     linked = link_studies(reports, pacs, args)
@@ -370,7 +437,7 @@ def main(argv=None):
     # Not a target: 1 for a bicuspid patient who also has a tricuspid or denied report, for a sensitivity analysis
     # that drops those studies.
     table["bav_patient_conflict"] = labels_flag(linked["bav_patient_conflict"]).astype(int).to_numpy()
-    table.to_csv(os.path.join(args.out_dir, "study_targets.csv"), index=False)
+    table.to_csv(os.path.join(stage, "study_targets.csv"), index=False)
     print(f"[write]  study_targets.csv: {len(table)} studies, {len(TASKS)} targets.")
     info = {"targets": describe(table), "tasks": TASKS, "classes": CLASSES, "units": UNITS,
             "sources": {"reports": os.path.basename(args.reports), "pacs": os.path.basename(args.pacs)}}
@@ -386,15 +453,14 @@ def main(argv=None):
         with_targets = merged[list(TASKS)].notna().any(axis=1)
         print(f"[videos] {len(videos)} videos in {videos[args.study_col].nunique()} studies; "
               f"{int(with_targets.sum())} videos ({merged.loc[with_targets, args.study_col].nunique()} studies) have at least one target.")
-        merged.to_csv(os.path.join(args.out_dir, "videos_with_targets.csv"), index=False)
+        merged.to_csv(os.path.join(stage, "videos_with_targets.csv"), index=False)
         per_study = merged.drop_duplicates(args.study_col)
         if args.split_col in per_study.columns:
             info["splits"] = {str(split): describe(rows) for split, rows in per_study.groupby(args.split_col)}
         else:
             info["splits"] = {"all": describe(per_study)}
-    with open(os.path.join(args.out_dir, "targets_info.json"), "w") as f:
-        json.dump(info, f, indent=2)
-    print(f"[write]  targets_info.json")
+    publish(stage, args.out_dir, info)
+    print(f"[write]  {INFO}, in {args.out_dir}")
 
 
 if __name__ == "__main__":

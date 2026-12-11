@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -234,6 +235,77 @@ class TestPatientAgreement(unittest.TestCase):
     def test_zeros_do_not_turn_a_real_id_into_a_placeholder_on_the_other_side(self):
         self.assertEqual(self.linked("0UNKNOWN", "UNKNOWN"), 0)
         self.assertEqual(self.linked("UNKNOWN", "0UNKNOWN"), 0)
+
+
+class TestOneBuild(unittest.TestCase):
+    """The three outputs are published together, under a lock, or not at all."""
+
+    def inputs(self, tmp, ef=35):
+        reports = pd.DataFrame([{"AccessionNumber": "RA1", "Dossier": "123",
+                                 **report(**{"Visually Estimated EF": ef})}])
+        pacs = pd.DataFrame([{"AccessionNumber": "RA1", "StudyInstanceUID": "1.2.1", "PatientID": "123"}])
+        videos = pd.DataFrame([{"video_path": "/v/a.mp4", "study_id": "1.2.1", "patient_id": "123", "split": "train"}])
+        r, p, v = (os.path.join(tmp, f"{name}_{ef}.csv") for name in ("reports", "pacs", "videos"))
+        reports.to_csv(r, index=False)
+        pacs.to_csv(p, index=False)
+        videos.to_csv(v, index=False)
+        return r, p, v
+
+    def run_build(self, out, r, p, v=None):
+        argv = ["--reports", r, "--pacs", p, "--out-dir", out] + (["--videos", v] if v else [])
+        with contextlib.redirect_stdout(io.StringIO()):
+            mst.main(argv)
+
+    def contents(self, out):
+        result = {}
+        for name in sorted(os.listdir(out)):
+            with open(os.path.join(out, name), "rb") as f:
+                result[name] = f.read()
+        return result
+
+    def test_the_description_names_the_tables_it_belongs_to(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out")
+            self.run_build(out, *self.inputs(tmp))
+            self.assertEqual(sorted(os.listdir(out)),
+                             ["study_targets.csv", "targets_info.json", "videos_with_targets.csv"])
+            with open(os.path.join(out, "targets_info.json")) as f:
+                files = json.load(f)["files"]
+            self.assertEqual(files, {name: mst.sha256(os.path.join(out, name))
+                                     for name in ("study_targets.csv", "videos_with_targets.csv")})
+
+    def test_a_build_that_fails_leaves_the_previous_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out")
+            self.run_build(out, *self.inputs(tmp))
+            before = self.contents(out)
+            # Fails after study_targets.csv is staged, before anything is published.
+            with mock.patch.object(mst, "describe", side_effect=RuntimeError("stop")):
+                with self.assertRaisesRegex(RuntimeError, "stop"):
+                    self.run_build(out, *self.inputs(tmp, ef=60))
+            self.assertEqual(self.contents(out), before)    # no staging folder or lock left behind either
+
+    def test_a_second_build_into_the_same_folder_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out")
+            self.run_build(out, *self.inputs(tmp))
+            before = self.contents(out)
+            lock = os.path.join(out, mst.LOCK)
+            open(lock, "w").close()
+            with self.assertRaisesRegex(RuntimeError, "another build is writing"):
+                self.run_build(out, *self.inputs(tmp, ef=60))
+            os.remove(lock)
+            self.assertEqual(self.contents(out), before)
+
+    def test_video_targets_of_an_earlier_build_do_not_survive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out")
+            self.run_build(out, *self.inputs(tmp))
+            r, p, _ = self.inputs(tmp, ef=60)
+            self.run_build(out, r, p)
+            self.assertEqual(sorted(os.listdir(out)), ["study_targets.csv", "targets_info.json"])
+            with open(os.path.join(out, "targets_info.json")) as f:
+                self.assertEqual(list(json.load(f)["files"]), ["study_targets.csv"])
 
 
 class TestEndToEnd(unittest.TestCase):
