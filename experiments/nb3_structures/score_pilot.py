@@ -43,6 +43,18 @@ def load_pred(arm, frame_id, rep, shape):
     return rgb
 
 
+def load_v3(frame_id):
+    """structure_localiser_v3 masks for the frame (localiser_reference.py), or None."""
+    f = f"{O}/localiser_v3/{frame_id}.npz"
+    if not os.path.exists(f):
+        return None
+    m = np.load(f)
+    return {k: m[k] > 0 for k in m.files}
+
+
+V3_OF = {"right_ventricle": "rv", "right_atrium": "ra"}  # structures with no CAMUS mask, scored against v3
+
+
 def clean_labels(lab):
     """Per structure: drop blobs smaller than MIN_BLOB (anti-aliased edges between two flat colours)."""
     out = np.full(lab.shape, -1, int)
@@ -104,6 +116,7 @@ def score_frames(frames):
     for row in frames.to_dict("records"):
         img, gt = C.frame_and_mask(row)
         sec = C.sector_mask(img)
+        v3 = load_v3(row["frame_id"])
         for arm in "ABC":
             asked = C.VIEW_STRUCTURES[row["view"]] if arm == "A" else C.CAMUS3
             labs = {}
@@ -123,6 +136,10 @@ def score_frames(frames):
                 rec["n_hallucinated"] = len(halluc)
                 for s in asked:
                     rec[f"present_{s}"] = bool((lab == NAMES.index(s)).any())
+                if v3 is not None and row["view"] == "A4C":
+                    for s, c in V3_OF.items():
+                        if s in asked and v3[c].sum() >= MIN_BLOB:
+                            rec[f"agree_v3_{s}"] = dice(lab == NAMES.index(s), v3[c])
                 for s, g in C.GT_LABEL.items():
                     if arm == "A" and s == "lv_myocardium":
                         continue
@@ -144,6 +161,16 @@ def score_frames(frames):
                     k = NAMES.index(s)
                     pr[f"r2r_{s}"] = dice(labs[0] == k, labs[1] == k)
                 pair_rows.append(pr)
+        if v3 is not None:
+            rec = dict(arm="L", rep=0, patient=row["patient"], view=row["view"], kind=row["kind"], frame_id=row["frame_id"],
+                       quality=row["quality"])
+            pm = {"left_ventricle": v3["lv"], "lv_myocardium": v3["epi"] & ~v3["lv"], "left_atrium": v3["la"],
+                  "lv_epicardium": v3["epi"]}
+            gm = {"left_ventricle": gt == 1, "lv_myocardium": gt == 2, "left_atrium": gt == 3, "lv_epicardium": np.isin(gt, [1, 2])}
+            for s in pm:
+                rec[f"dice_{s}"], rec[f"hd95_{s}"] = dice(pm[s], gm[s]), hd95(pm[s], gm[s])
+            rec["lv_area_mm2"], rec["lv_length_mm"] = area_length(v3["lv"])
+            rows.append(rec)
         a, ln = area_length(gt == 1)
         rows.append(dict(arm="GT", rep=0, patient=row["patient"], view=row["view"], kind=row["kind"], frame_id=row["frame_id"],
                          lv_area_mm2=a, lv_length_mm=ln))
@@ -153,7 +180,7 @@ def score_frames(frames):
 def ef_table(df, frames):
     ef_cfg = frames.groupby("patient").ef_cfg.first()  # CAMUS EF (2CH and 4CH cfgs carry the same patient EF)
     out = []
-    for arm in ("GT", "A", "B", "C"):
+    for arm in ("GT", "A", "B", "C", "L"):
         d = df[(df.arm == arm) & (df.rep == 0) & df.kind.isin(["ED", "ES"])].set_index(["patient", "view", "kind"])
         for p in ef_cfg.index:
             try:
@@ -257,9 +284,24 @@ def main():
     # coronary calibration: ~$0.045 for 1,186 in + 1,120 image out + 2,467 thinking tokens
     res["spend_estimated_usd"] = round(0.045 * sum(tok.values()) / (1186 + 1120 + 2467), 2)
     secs = [c for c in calls if c.get("image")]
-    for arm in "ABC":
+    for arm in "ABCL":
         a0 = df[(df.arm == arm) & (df.rep == 0)]
         if not len(a0):
+            continue
+        if arm == "L":  # same-frame baseline: the lab's structure_localiser_v3
+            r = {}
+            se = a0[a0.kind.isin(["ED", "ES"])]
+            for s in ("left_ventricle", "lv_myocardium", "left_atrium", "lv_epicardium"):
+                r[f"dice_{s}_edes"] = boot(se[f"dice_{s}"], se.patient)
+                r[f"hd95_mm_{s}_edes"] = boot(se[f"hd95_{s}"], se.patient)
+                for v in ("A2C", "A4C"):
+                    sv = se[se.view == v]
+                    r[f"dice_{s}_edes_{v}"] = boot(sv[f"dice_{s}"], sv.patient)
+            e = ef[ef.arm == "L"]
+            r["ef_mae_vs_camus"] = boot(e.err_vs_camus.abs(), e.patient)
+            r["ef_bias_vs_camus"] = boot(e.err_vs_camus, e.patient)
+            r["ef_r_vs_camus"] = round(float(e[["ef", "ef_camus"]].corr().iloc[0, 1]), 3) if len(e) > 2 else None
+            res["localiser_v3_same_frames"] = r
             continue
         r = {}
         sub_ed_es = a0[a0.kind.isin(["ED", "ES"])]
@@ -280,6 +322,10 @@ def main():
         r["frames_with_hallucination"] = boot(a0.n_hallucinated > 0, a0.patient)
         r["hallucinated_structures"] = pd.Series("|".join(a0.hallucinated.fillna("")).split("|")).replace("", np.nan).dropna().value_counts().to_dict()
         if arm == "A":
+            for s in V3_OF:
+                c = f"agree_v3_{s}"
+                if c in a0 and a0[c].notna().any():
+                    r[f"dice_vs_localiser_v3_{s}_A4C"] = boot(a0[c], a0.patient)
             for s in sorted(set(sum(C.VIEW_STRUCTURES.values(), []))):
                 if f"present_{s}" in a0:
                     r[f"drawn_{s}"] = boot(a0[f"present_{s}"].astype(float), a0.patient)

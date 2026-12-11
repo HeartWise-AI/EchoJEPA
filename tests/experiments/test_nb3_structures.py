@@ -13,6 +13,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, os.path.join(HERE, "experiments", "nb3_structures"))
 import common as C  # noqa: E402
 import score_pilot as S  # noqa: E402
+import structures_v2 as V  # noqa: E402
 
 
 class Decode(unittest.TestCase):
@@ -64,6 +65,49 @@ class Prompts(unittest.TestCase):
         self.assertIn("left atrial cavity", p)
         self.assertNotIn("right ventricular", p)
         self.assertIn("RGB(255, 0, 0)", p)
+
+
+class PhaseTwoStructures(unittest.TestCase):
+    def test_every_structure_has_a_colour_and_a_name(self):
+        for view, structures in V.VIEW_STRUCTURES.items():
+            self.assertIn(view, V.VIEW_NAME)
+            for s in structures:
+                self.assertIn(s, V.PALETTE, (view, s))
+                self.assertIn(s, V.NAMES, (view, s))
+
+    def test_colours_are_far_apart_and_not_black(self):
+        cols = np.array(list(V.PALETTE.values()), float)
+        d = np.linalg.norm(cols[:, None] - cols[None], axis=-1) + np.eye(len(cols)) * 1e9
+        self.assertGreaterEqual(d.min(), V.MIN_COLOUR_DIST)
+        self.assertTrue((np.linalg.norm(cols, axis=-1) >= 100).all())
+
+    def test_pilot_palette_is_unchanged_prefix(self):
+        self.assertEqual(list(V.PALETTE)[: len(C.PALETTE)], list(C.PALETTE))
+
+    def test_decode_round_trip(self):
+        names = list(V.PALETTE)
+        rgb = np.array([[V.PALETTE[s] for s in names]], np.uint8)
+        lab, unmatched = V.decode(rgb)
+        self.assertEqual(lab[0].tolist(), list(range(len(names))))
+        self.assertEqual(unmatched, 0)
+
+    def test_routing_v2_structures_are_covered(self):
+        import yaml
+        routing = yaml.safe_load(open(os.path.join(HERE, "configs", "radar", "radar_routing_v2.yaml")))
+        radar = {"lv": "left_ventricle", "rv": "right_ventricle", "la": "left_atrium", "ra": "right_atrium",
+                 "mitral": "mitral_valve", "aortic": "aortic_valve", "tricuspid": "tricuspid_valve",
+                 "pulmonic": "pulmonic_valve", "ivc": "inferior_vena_cava", "pericardium": "pericardium"}
+        drawn = set(sum(V.VIEW_STRUCTURES.values(), []))
+        for s in routing["structures"]:
+            if s["name"] in radar:
+                self.assertIn(radar[s["name"]], drawn, s["name"])
+        self.assertTrue({"aortic_root", "ascending_aorta", "aortic_arch", "descending_aorta"} <= drawn)  # RADAR "aorta"
+
+    def test_prompt_mentions_view_and_each_colour(self):
+        p = V.prompt("PSAX_AV")
+        self.assertIn("aortic valve level", p)
+        for s in V.VIEW_STRUCTURES["PSAX_AV"]:
+            self.assertIn(f"RGB{V.PALETTE[s]}", p)
 
 
 if __name__ == "__main__":
