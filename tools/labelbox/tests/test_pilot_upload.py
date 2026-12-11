@@ -1116,6 +1116,22 @@ class ViewRelabelTests(unittest.TestCase):
             with self.assertRaisesRegex(UploadError, "view_review items"):
                 read_plan(Path(folder))
 
+    def test_a_folder_prepared_without_prefill_uploads_and_batches_but_imports_nothing(self):
+        calls = []
+
+        class Api(FakeApi):
+            def ensure_prelabels(self, workspace, candidates, *, name, refresh=False, form=COLUMN_REVIEW):
+                calls.append(form)
+                return True
+
+        with tempfile.TemporaryDirectory() as folder:
+            plan = self.plan(folder, views=(("a", ""), ("b", "")))
+            rows = preview(plan, WORKSPACES["view_relabel"])["rows"]
+            result = ensure_upload(Api(), plan)
+        self.assertIsNone(plan.prelabel_form())
+        self.assertEqual([row["prelabel_records"] for row in rows], [0, 0])
+        self.assertEqual((calls, result.prelabels_imported, result.rows), ([], False, 2))
+
     def test_the_upload_imports_the_views_into_the_view_project(self):
         calls = []
 

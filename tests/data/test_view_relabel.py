@@ -176,12 +176,12 @@ class TestPrepare(unittest.TestCase):
     def write_info(self, calibration):
         Path(str(self.flags) + ".info.json").write_text(json.dumps({"calibration": calibration}))
 
-    def run_prepare(self, changed=(), batch_number=None, shuffle=False):
+    def run_prepare(self, changed=(), batch_number=None, shuffle=False, no_prefill=False):
         def encode(_ffmpeg, _source, target):
             Path(target).write_bytes(b"video " + target.encode())
 
         args = mock.Mock(out_dir=str(self.dir), flags=str(self.flags), out=self.root / "upload", ffmpeg="ffmpeg",
-                         batch_number=batch_number, shuffle=shuffle)
+                         batch_number=batch_number, shuffle=shuffle, no_prefill=no_prefill)
         with mock.patch.object(rp, "screen_chain", return_value={}), \
                 mock.patch.object(vl.clip_screen, "changed_media", return_value=list(changed)), \
                 mock.patch("tools.labelbox.workflow_test.encode", encode), \
@@ -256,6 +256,80 @@ class TestPrepare(unittest.TestCase):
         (self.root / "upload" / "file").write_text("x")
         with self.assertRaisesRegex(SystemExit, "new or empty"):
             self.run_prepare()
+
+    def test_no_prefill_sends_no_view_and_keeps_the_predicted_view_private(self):
+        plan = read_plan(self.run_prepare(no_prefill=True))
+        self.assertEqual(set(plan.views.values()), {""})
+        self.assertIsNone(plan.prelabel_form())
+        self.assertEqual(plan.prelabel_items(), [])
+        picked = pd.read_csv(self.dir / vl.PICKED, dtype=str)
+        self.assertEqual(sorted(picked.view), ["A4C", "PLAX_ZOOM", "PSAX"])
+        self.assertFalse(json.loads((self.root / "upload" / vl.PREPARE_RECORD).read_text())["prefill"])
+
+    def test_a_stratified_draw_keeps_each_strata_quota(self):
+        keys = [vl.global_key(b"secret", f"/a/b/{i}/clip{i}.mp4") for i in range(3)]
+        pd.DataFrame({"global_key": keys, "stratum": ["S1", "S2", "S1"]}).to_csv(self.dir / vl.STRATA, index=False)
+        (self.dir / vl.RECORD).write_text(json.dumps({"quotas": {"S1": 1, "S2": 1}, "by": "stratum"}))
+        plan = read_plan(self.run_prepare())
+        self.assertEqual(list(plan.views), [keys[0], keys[1]])  # the first of S1 in drawn order, then S2
+        strata = pd.read_csv(self.dir / "picked_strata.csv", dtype=str)
+        self.assertEqual(strata.stratum.tolist(), ["S1", "S2"])
+        self.assertEqual(json.loads((self.root / "upload" / vl.PREPARE_RECORD).read_text())["strata"],
+                         {"S1": 1, "S2": 1})
+
+    def test_a_drawn_clip_without_a_stratum_stops(self):
+        pd.DataFrame({"global_key": ["radar-view-" + "0" * 24], "stratum": ["S1"]}).to_csv(self.dir / vl.STRATA,
+                                                                                             index=False)
+        (self.dir / vl.RECORD).write_text(json.dumps({"quotas": {"S1": 1}, "by": "stratum"}))
+        with self.assertRaises(SystemExit):
+            self.run_prepare()
+
+
+class TestStrataDraw(unittest.TestCase):
+    """`draw --strata` on a synthetic manifest: only listed clips, quotas by stratum, the record's denominators."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        rows = ([{"view": "OTHER"} for _ in range(8)] + [{"view": "A4C"} for _ in range(8)]
+                + [{"view": "PSAX", "split": "test"} for _ in range(4)])
+        self.clips = manifest(rows)
+        self.clips.to_parquet(self.root / "videos.parquet")
+        strata = pd.DataFrame({"video_path": self.clips.video_path,
+                               "stratum": ["S1"] * 8 + ["S2"] * 6 + [None, None] + ["S1"] * 4})
+        self.strata = self.root / "strata.parquet"
+        strata.dropna().to_parquet(self.strata)
+        (self.root / "quotas.json").write_text(json.dumps({"S1": 2, "S2": 3}))
+
+    def run_draw(self, *extra):
+        out = self.root / "draw"
+        with contextlib.redirect_stdout(io.StringIO()):
+            vl.main(["draw", "--videos", str(self.root / "videos.parquet"), "--out-dir", str(out), "--seed", "3",
+                     "--quotas", str(self.root / "quotas.json"), "--strata", str(self.strata), "--oversample", "1",
+                     "--min-draw", "0", *extra])
+        return out
+
+    def test_only_listed_train_clips_by_stratum(self):
+        out = self.run_draw()
+        drawn = pd.read_csv(out / "shortlist_clips.csv", dtype=str)
+        strata = pd.read_csv(out / vl.STRATA, dtype=str)
+        self.assertEqual(strata.global_key.tolist(), drawn.global_key.tolist())
+        self.assertEqual(strata.stratum.value_counts().to_dict(), {"S2": 3, "S1": 2})
+        listed = set(self.clips.video_path[:14])
+        self.assertTrue(set(drawn.video_path) <= listed)  # never an unlisted or a test-split clip
+        record = json.loads((out / vl.RECORD).read_text())
+        self.assertEqual(record["by"], "stratum")
+        self.assertEqual(record["eligible"], {"S1": {"clips": 8, "patients": 8}, "S2": {"clips": 6, "patients": 6}})
+
+    def test_strata_need_quotas_by_stratum(self):
+        (self.root / "quotas.json").write_text(json.dumps({"A4C": 2}))
+        with self.assertRaisesRegex(SystemExit, "A4C"):
+            self.run_draw()
+
+    def test_a_clip_listed_twice_stops(self):
+        pd.DataFrame({"video_path": [self.clips.video_path[0]] * 2, "stratum": ["S1", "S2"]}).to_parquet(self.strata)
+        with self.assertRaisesRegex(SystemExit, "once"):
+            self.run_draw()
 
 
 if __name__ == "__main__":

@@ -19,6 +19,12 @@ earlier batches' `shortlist_clips.csv` among the `--exclude-patients` lists, and
 The batch number names the batch and its prefill import in Labelbox apart from the earlier ones; `--shuffle` mixes the
 views, so that a batch reviewed in part covers every view.
 
+A batch drawn by strata in place of predicted views: `draw --strata STRATA` (a parquet or CSV with video_path and
+stratum; only its clips can be drawn) with `--quotas` naming strata. The draw writes each drawn clip's stratum to
+`shortlist_strata.csv` and each stratum's eligible clips to the record (the denominators of the sampling weights), and
+`prepare` keeps each stratum's quota. `prepare --no-prefill` leaves every clip without a prefill (the reviewer sees no
+predicted view); `picked_clips.csv` still holds the predicted view.
+
 `draw` takes train-split clips of imaging modes (B-mode and color Doppler), never a still, a listed patient or a listed
 clip, and at most one clip per patient. It draws more than the set needs, because the screen removes some. `prepare`
 keeps only what the calibrated screen keeps, leaves out GE 3D and multi-panel image codes as the pilot does, checks the
@@ -48,6 +54,7 @@ OTHER_CLASSES_TOTAL = 400
 KEY_PREFIX, STUDY_KEY_PREFIX = "radar-view-", "radar-view-study-"
 REMOVED_COLUMNS = (*rp.CLIP_COLUMNS, "reasons")
 RECORD, PREPARE_RECORD, PICKED = "shortlist.json", "prepare.json", "picked_clips.csv"
+STRATA = "shortlist_strata.csv"  # global_key, stratum of a draw by strata.
 MEDIA_LOG = "media.log"
 
 
@@ -106,13 +113,23 @@ def eligible_clips(every, excluded_patients, excluded_tails):
     return clips[~fails & ~listed & clips.view.notna()]
 
 
-def draw_clips(clips, wanted, seed):
-    """`wanted` clips of each view, at most one clip per patient over all views, the rarest views choosing first."""
+def read_strata(path, inputs):
+    """{video_path: stratum} of a --strata file (parquet or CSV with video_path and stratum)."""
+    table = (inputs.parquet(path, columns=["video_path", "stratum"]) if path.endswith(".parquet")
+             else inputs.csv(path, dtype=str, usecols=["video_path", "stratum"]))
+    if table.video_path.duplicated().any() or table.stratum.isna().any() or (table.stratum == "").any():
+        raise SystemExit("--strata must give each listed clip one stratum, once.")
+    return table
+
+
+def draw_clips(clips, wanted, seed, by="view"):
+    """`wanted` clips of each view (or of each value of the column `by`), at most one clip per patient over all of
+    them, the rarest choosing first."""
     shuffled = clips.sample(frac=1.0, random_state=seed)
     drawn, used = [], set()
-    pools = shuffled.groupby("view", observed=True).size()
+    pools = shuffled.groupby(by, observed=True).size()
     for view in sorted(wanted, key=lambda v: (pools.get(v, 0), v)):
-        pool = shuffled[(shuffled.view == view) & ~shuffled.patient_id.isin(used)].drop_duplicates("patient_id")
+        pool = shuffled[(shuffled[by] == view) & ~shuffled.patient_id.isin(used)].drop_duplicates("patient_id")
         taken = pool.head(wanted[view])
         drawn.append(taken)
         used |= set(taken.patient_id)
@@ -144,7 +161,8 @@ def _with_columns(clips, secret):
 def draw(args):
     ensure_outside_repo(args.out_dir, "--out-dir")
     clip_screen.private_dir(args.out_dir)
-    rp.clear_outputs(args.out_dir, ("shortlist_clips.csv", "reference_clips.csv", "removed_clips.csv", RECORD, PICKED))
+    rp.clear_outputs(args.out_dir, ("shortlist_clips.csv", "reference_clips.csv", "removed_clips.csv", STRATA, RECORD,
+                                    PICKED))
     inputs = clip_screen.Inputs(__file__)
     columns = [c for c in rp.CLIP_COLUMNS if c not in rp.DERIVED_COLUMNS] + ["split", "acq_confidence",
                                                                              "acq_vendor_validated"]
@@ -152,38 +170,53 @@ def draw(args):
     every = inputs.parquet(args.videos, columns=columns)
     clips = eligible_clips(every, rp.excluded_patients(args.exclude_patients, inputs),
                            excluded_clips(args.exclude_clips, inputs))
+    by, pool = "view", clips
+    if args.strata is not None:
+        if args.quotas is None:
+            raise SystemExit("--strata needs --quotas naming its strata.")
+        by = "stratum"
+        pool = clips.merge(read_strata(args.strata, inputs), on="video_path", how="inner", validate="one_to_one")
     target = (quotas(clips.view.unique()) if args.quotas is None
-              else quotas_from(args.quotas, clips.view.unique(), inputs))
+              else quotas_from(args.quotas, pool[by].unique(), inputs))
     wanted = {view: max(round(n * args.oversample), args.min_draw) for view, n in target.items()}
-    drawn = draw_clips(clips, wanted, args.seed)
-    short = {v: int((drawn.view == v).sum()) for v, n in target.items() if (drawn.view == v).sum() < n}
+    drawn = draw_clips(pool, wanted, args.seed, by=by)
+    short = {v: int((drawn[by] == v).sum()) for v, n in target.items() if (drawn[by] == v).sum() < n}
     if short:
         raise SystemExit(f"Too few patients for the set in {short}: no list was written.")
     secret = rp.load_secret(args.out_dir)
     reference = reference_clips(clips, drawn, args.reference_per_layout, args.seed)
-    outputs = [os.path.join(args.out_dir, n) for n in ("shortlist_clips.csv", "reference_clips.csv", "removed_clips.csv")]
+    names = ["shortlist_clips.csv", "reference_clips.csv", "removed_clips.csv"] + ([STRATA] if args.strata else [])
+    outputs = [os.path.join(args.out_dir, n) for n in names]
     _with_columns(drawn, secret).to_csv(outputs[0], index=False)
     _with_columns(reference, secret).to_csv(outputs[1], index=False)
     pd.DataFrame(columns=list(REMOVED_COLUMNS)).to_csv(outputs[2], index=False)  # the set removes no clip of a study.
+    if args.strata:
+        _write_private(outputs[3], drawn.assign(global_key=[global_key(secret, p) for p in drawn.video_path])[
+            ["global_key", "stratum"]].to_csv(index=False))
     inputs.check(*outputs)
     record = {"created_utc": _now(), "code_commit": git_commit(), "code_sha256": clip_screen.code_sha256(__file__),
-              "seed": args.seed, "quotas": target, "drawn": {k: int(n) for k, n in drawn.view.value_counts().items()},
+              "seed": args.seed, "quotas": target, "drawn": {k: int(n) for k, n in drawn[by].value_counts().items()},
               "reference_clips": int(len(reference)), "manifest_commit": built_at,
               "inputs": {os.path.abspath(p): inputs.digest(p)
                          for p in (args.videos, *args.exclude_patients, *args.exclude_clips,
-                                   *([args.quotas] if args.quotas else []))},
+                                   *([args.quotas] if args.quotas else []), *([args.strata] if args.strata else []))},
               "outputs": rp.file_hashes(*outputs)}
+    if args.strata:
+        # Each stratum's eligible clips (every rule and list applied) and patients: the sampling weights' denominators.
+        record["by"] = "stratum"
+        record["eligible"] = {k: {"clips": int(n), "patients": int(pool[pool[by] == k].patient_id.nunique())}
+                              for k, n in pool[by].value_counts().items()}
     _write_private(os.path.join(args.out_dir, RECORD), json.dumps(record, indent=2) + "\n")
     print(f"[draw] {len(drawn)} clips to screen for a set of {sum(target.values())}, in {len(target)} classes; "
           f"{len(reference)} reference clips.")
 
 
-def pick_clips(clips, target):
-    """The first `target` clips of each view, in drawn order, among those the screen keeps and the pilot would keep
-    for their image code. A view short of its quota stops the run."""
+def pick_clips(clips, target, by="view"):
+    """The first `target` clips of each view (or value of `by`), in drawn order, among those the screen keeps and the
+    pilot would keep for their image code. A view short of its quota stops the run."""
     kept = clips[(clips.decision == "keep") & ~rp.pilot_rule(clips).str.contains("3d_or_multipanel", regex=False)]
-    picked = pd.concat([kept[kept.view == view].head(n) for view, n in target.items()])
-    short = {v: f"{int((picked.view == v).sum())} of {n}" for v, n in target.items() if (picked.view == v).sum() < n}
+    picked = pd.concat([kept[kept[by] == view].head(n) for view, n in target.items()])
+    short = {v: f"{int((picked[by] == v).sum())} of {n}" for v, n in target.items() if (picked[by] == v).sum() < n}
     if short:
         raise SystemExit(f"The screen keeps too few clips of {short}: nothing was prepared. Run draw again with a "
                          "larger --oversample or --min-draw, then the screen.")
@@ -209,7 +242,13 @@ def prepare(args):
     flags = inputs.parquet(args.flags)
     flags = flags[["video_path", "decision", "decision_reasons", "pixel_mode", *rp.MEDIA_COLUMNS]]
     screened = rp.resolve_modes(rp.screened_clips(clips, flags))
-    picked = pick_clips(screened, record["quotas"])
+    by = record.get("by", "view")
+    if by == "stratum":
+        strata = inputs.csv(os.path.join(args.out_dir, STRATA), dtype=str)
+        screened = screened.merge(strata, on="global_key", how="left", validate="one_to_one")
+        if screened.stratum.isna().any():
+            raise SystemExit(f"{STRATA} lacks a stratum for some drawn clips: run draw again.")
+    picked = pick_clips(screened, record["quotas"], by=by)
     if args.shuffle:  # with the draw's seed: the order, like the clips, is reproducible.
         picked = picked.sample(frac=1.0, random_state=record["seed"])
     changed = clip_screen.changed_media(picked, os.path.join(args.out_dir, MEDIA_LOG))
@@ -234,7 +273,7 @@ def prepare(args):
             raise SystemExit(f"Clip {number} ({clip.global_key}): {detail}.")
         rows.append({"global_key": clip.global_key, "form": "view_review", "study_key": set_key(secret),
                      "copy_sha256": sha256(target)})
-        views.append({"global_key": clip.global_key, "view": clip.view})
+        views.append({"global_key": clip.global_key, "view": "" if args.no_prefill else clip.view})
         print(f"[prepare] {number}/{len(picked)}", end="\r", flush=True)
     items = os.path.join(out, ITEMS)
     _private_dir(items)
@@ -249,11 +288,16 @@ def prepare(args):
     except UploadError as exc:
         raise SystemExit(f"The prepared folder fails the uploader's checks: {exc}")
     picked_path = os.path.join(args.out_dir, PICKED)
+    # picked_clips.csv keeps the columns the label export reads; a stratified batch's strata go to their own file.
     write_private(picked_path, picked[[*rp.CLIP_COLUMNS, "video_sha256"]].to_csv(index=False))
+    if by == "stratum":
+        write_private(os.path.join(args.out_dir, "picked_strata.csv"),
+                      picked[["global_key", "stratum"]].to_csv(index=False))
     inputs.check(picked_path)
     write_private(os.path.join(out, PREPARE_RECORD), json.dumps({
         "created_utc": _now(), "code_commit": git_commit(), "form": FORM_NAME, "encode": ENCODE, "clips": len(rows),
-        "batch_number": args.batch_number, "shuffled": bool(args.shuffle),
+        "batch_number": args.batch_number, "shuffled": bool(args.shuffle), "prefill": not args.no_prefill,
+        **({"strata": {k: int(n) for k, n in picked.stratum.value_counts().items()}} if by == "stratum" else {}),
         "views": {k: int(n) for k, n in picked.view.value_counts().items()},
         "modes": {k: int(n) for k, n in picked.acq_category.fillna("unknown").value_counts().items()},
         "vendors": {k: int(n) for k, n in picked.vendor.fillna("unknown").value_counts().items()},
@@ -285,7 +329,8 @@ def main(argv=None):
     d.add_argument("--min-draw", type=int, default=50, help="clips drawn at least for each class")
     d.add_argument("--reference-per-layout", type=int, default=50)
     d.add_argument("--quotas", help="a JSON object {view: clips} in place of the first batch's 400 PSAX, 200 "
-                                    "PLAX_ZOOM and 400 spread over the other classes")
+                                    "PLAX_ZOOM and 400 spread over the other classes ({stratum: clips} with --strata)")
+    d.add_argument("--strata", help="a parquet or CSV with video_path and stratum: draw only these clips, by stratum")
     p = sub.add_parser("prepare", help="the upload folder of the clips the screen keeps")
     p.add_argument("--out-dir", required=True, help="the folder of `draw`")
     p.add_argument("--flags", required=True, help="clip_screen.py flag output")
@@ -295,6 +340,7 @@ def main(argv=None):
                                                     "its prefill import in Labelbox")
     p.add_argument("--shuffle", action="store_true", help="mix the views in the batch, in an order set by the "
                                                           "draw's seed")
+    p.add_argument("--no-prefill", action="store_true", help="no prefill: every clip opens with no view")
     args = parser.parse_args(argv)
     if args.command == "prepare" and args.batch_number is not None and args.batch_number < 2:
         parser.error("--batch-number is 2 or more: the first batch has none")

@@ -241,12 +241,13 @@ class Plan:
                     kind=self.kind, views=self.views if form == VIEW_REVIEW else {}, batch=self.batch)
 
     def prelabel_form(self) -> str | None:
-        """The form this folder prefills, if any."""
-        return COLUMN_REVIEW if self.candidates else VIEW_REVIEW if self.views else None
+        """The form this folder prefills, if any: a view review folder whose views are all empty prefills nothing."""
+        return COLUMN_REVIEW if self.candidates else VIEW_REVIEW if any(self.views.values()) else None
 
     def prelabel_items(self) -> list[Mapping[str, Any]]:
         """What the prelabels are made from: the column review's candidates, or each clip's predicted view."""
-        return list(self.candidates.values()) or [{"global_key": key, "view": view} for key, view in self.views.items()]
+        return list(self.candidates.values()) or [{"global_key": key, "view": view} for key, view in self.views.items()
+                                                  if view]
 
 
 def _read_csv(path: Path) -> list[dict[str, str]]:

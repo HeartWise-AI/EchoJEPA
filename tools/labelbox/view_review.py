@@ -46,8 +46,9 @@ def build_form() -> dict:
 
 
 def prelabels(item: dict) -> list[dict]:
-    """The prefill of one clip (`global_key`, `view`, the classifier's prediction): its view, unless it has no level."""
-    if item["view"] == NO_LEVEL:
+    """The prefill of one clip (`global_key`, `view`, the classifier's prediction): its view, unless it has no level
+    or is empty (a batch prepared without prefill)."""
+    if item["view"] in (NO_LEVEL, ""):
         return []
     if item["view"] not in view_choices():
         raise ValueError("A predicted view is not a choice of the view review")
