@@ -78,7 +78,11 @@ def main():
         if os.path.exists(f):
             continue
         img, _ = C.frame_and_mask(row)
-        np.savez_compressed(f, **predict(net, img, a.device))
+        m = predict(net, img, a.device)
+        if row["view"] == "A2C":  # v3's view gate (infer.py): RV / RA only on A4C / A5C
+            m["rv"][:] = 0
+            m["ra"][:] = 0
+        np.savez_compressed(f, **m)
         n += 1
     print(f"LOCALISER_DONE new {n}, total {len(os.listdir(out))}")
 

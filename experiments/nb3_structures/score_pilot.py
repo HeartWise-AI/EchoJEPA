@@ -33,6 +33,8 @@ F = f"{O}/figures"
 NAMES = list(V2.PALETTE)  # pilot palette + Phase 2 colours (same indices for the pilot structures)
 SPACING = 0.308  # mm per pixel, every CAMUS frame (isotropic)
 MIN_BLOB = 300   # px (~28 mm²): smaller specks are anti-aliased edges, not structures
+MIN_HALF_WIDTH = 2.5  # px: thinner components are 1-2 px blend lines along a colour boundary (red+green decodes as
+#                       pericardium brown, blue+black as dark blue). Thinnest real structures (valves) measured >= 3.0.
 RNG = np.random.default_rng(0)
 
 
@@ -65,7 +67,8 @@ def clean_labels(lab):
         m, n = ndi.label(lab == k)
         if n:
             sizes = ndi.sum(np.ones_like(m), m, range(1, n + 1))
-            keep = np.isin(m, 1 + np.flatnonzero(sizes >= MIN_BLOB))
+            half = ndi.maximum(ndi.distance_transform_edt(m > 0), m, range(1, n + 1))
+            keep = np.isin(m, 1 + np.flatnonzero((sizes >= MIN_BLOB) & (np.asarray(half) >= MIN_HALF_WIDTH)))
             out[keep] = k
     return out
 

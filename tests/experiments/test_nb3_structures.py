@@ -38,6 +38,14 @@ class Decode(unittest.TestCase):
         self.assertEqual((out == 0).sum(), 900)
         self.assertEqual((out == 3).sum(), 0)
 
+    def test_thin_blend_lines_are_dropped(self):
+        lab = np.full((100, 400), -1)
+        lab[10:12, :] = 13               # 2 px x 400 px line (800 px): a colour-blend edge, not a structure
+        lab[40:48, :] = 5                # 8 px thick band (valve-like): kept
+        out = S.clean_labels(lab)
+        self.assertEqual((out == 13).sum(), 0)
+        self.assertEqual((out == 5).sum(), 8 * 400)
+
 
 class Metrics(unittest.TestCase):
     def test_dice_and_hd95(self):
