@@ -196,7 +196,7 @@ def patient_bav_labels(patient, date, definite, uncertain, contra, prosthesis, h
     bav = patient.map(g.bav.any()).astype(bool)
     uncertain_only = ~bav & patient.map(g.unc.any()).astype(bool)
     conflict = bav & patient.map(g.contra.any()).astype(bool)
-    first = patient.map(k[k.prosth].groupby("pid").date.min())
+    first = pd.Series(k[k.prosth].groupby("pid").date.min().reindex(patient.to_numpy()).to_numpy(), index=patient.index)
     replaced = prosthesis | (first.notna() & (date >= first))
     reason = pd.Series(np.select([replaced, ~has_text, bav, uncertain_only],
                                  ["prosthesis", "no_av_text", "bav_patient", "uncertain_only"], "negative"), index=patient.index)
