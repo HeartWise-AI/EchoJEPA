@@ -8,6 +8,7 @@ import numpy as np
 import torch
 
 from evals.radar_frozen.linear_probe import (
+    ROUTED_STRUCTURE,
     check_outside_repo,
     fit_logistic,
     fit_ridge,
@@ -18,6 +19,7 @@ from evals.radar_frozen.linear_probe import (
     token_means,
 )
 from evals.radar_frozen.train import REPO
+from src.models.radar.routing import load_routing
 
 
 def synthetic(n, d, seed, noise=0.1):
@@ -101,6 +103,13 @@ class TestPooling(unittest.TestCase):
         self.assertEqual(routed[0, :, 0].tolist(), [2.0, 3.0, 0.0])
         self.assertEqual(has[0].tolist(), [True, True, False])
         self.assertEqual(study[0, 0].item(), 2.0)
+
+    def test_routed_structures_exist_and_new_targets_are_routed(self):
+        names = {s.name for s in load_routing().structures}
+        self.assertFalse(set(ROUTED_STRUCTURE.values()) - names)
+        self.assertEqual(ROUTED_STRUCTURE["pericardial_effusion_present"], "pericardium")
+        self.assertEqual(ROUTED_STRUCTURE["pericardial_effusion_significant"], "pericardium")
+        self.assertEqual(ROUTED_STRUCTURE["bicuspid_av"], ROUTED_STRUCTURE["as_present"])   # the aortic valve
 
     def test_out_dir_inside_repo_is_refused(self):
         with self.assertRaises(ValueError):

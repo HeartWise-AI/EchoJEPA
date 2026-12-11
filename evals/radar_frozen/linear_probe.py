@@ -81,9 +81,10 @@ ROUTED_STRUCTURE = {
     "rvsp": "rv", "rv_basal_diameter": "rv", "tapse": "rv", "rv_s_prime": "rv", "rv_dysfunction": "rv",
     "rv_dilated": "rv", "la_dimension": "la", "lavi": "la", "lvot_diameter": "aortic", "av_peak_velocity": "aortic",
     "av_mean_gradient": "aortic", "av_area": "aortic", "as_present": "aortic", "as_severe": "aortic",
-    "ar_modsev": "aortic", "mr_modsev": "mitral", "mv_stenosis": "mitral", "tr_peak_velocity": "tricuspid",
+    "ar_modsev": "aortic", "bicuspid_av": "aortic", "mr_modsev": "mitral", "mv_stenosis": "mitral", "tr_peak_velocity": "tricuspid",
     "tr_modsev": "tricuspid", "pr_modsev": "pulmonic", "aortic_root": "aorta", "ivc_diameter": "ivc",
-    "rap_elevated": "ivc", "pericardial_effusion": "pericardium",
+    "rap_elevated": "ivc", "pericardial_effusion": "pericardium",   # binary in targets built before the v2 labels
+    "pericardial_effusion_present": "pericardium", "pericardial_effusion_significant": "pericardium",
 }
 RIDGE_PENALTIES = tuple(10.0 ** np.linspace(-3, 4, 15))      # times the number of training rows
 LOGISTIC_PENALTIES = tuple(10.0 ** np.linspace(-5, 2, 8))    # on the mean log-loss

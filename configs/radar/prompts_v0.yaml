@@ -156,6 +156,7 @@ tasks:
   pericardial_effusion:
     mode: binary
     structure: pericardium
+    target: pericardial_effusion_present   # any effusion; the `pericardial_effusion` column has 3 classes
     parser_attribute: pericardial_effusion
     label_sources:
       - "Épanchement péricardique."

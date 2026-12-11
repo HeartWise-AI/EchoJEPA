@@ -231,24 +231,31 @@ encoder of the other study probe configs. No echo region decoder exists in this 
 
 ## Targets from the DeepECHO report
 
-[`data/make_study_targets.py`](../data/make_study_targets.py) derives 45 study-level targets from
-the cleaned DeepECHO report export (`df_report_2006_2026_clean.parquet`), links them to studies
-through the PACS index (accession number to StudyInstanceUID, as `link_ef_labels.py` does) and
-joins them onto the issue #6 `videos.csv`, giving `videos_with_targets.csv`, the manifest the
-probe reads, and `targets_info.json`, every target's task, units and distribution per split.
+[`data/make_study_targets.py`](../data/make_study_targets.py) derives 48 study-level targets from
+the cleaned DeepECHO report export with the report labels v2 (`df_report_2006_2026_clean_labels_v2.parquet`, written
+by [`data/derive_report_labels.py`](../data/derive_report_labels.py)), links them to studies through the PACS index
+(accession number to StudyInstanceUID, as `link_ef_labels.py` does) and joins them onto the issue #6
+`videos.csv`, giving `videos_with_targets.csv`, the manifest the probe reads, and `targets_info.json`,
+every target's task, units and distribution per split. An export without the v2 label columns is refused.
+Targets built before the v2 labels had a binary `pericardial_effusion` derived from the pericardium text; this
+version cannot rebuild them (that rule is in the git history), and `pericardial_effusion` is now a 3-class target.
 
 | Group | Targets | Rule |
 |---|---|---|
 | Regression (report units) | `lvef`, `rvsp`, `lvidd`, `lvids`, `ivsd`, `lvpwd`, `lvot_diameter`, `la_dimension`, `lavi` (mL/m², the export's L/m² × 1000), `rv_basal_diameter`, `tapse`, `rv_s_prime`, `av_peak_velocity` and `tr_peak_velocity` (m/s), `av_mean_gradient`, `av_area`, `e_over_e_prime` (mean of lateral and septal), `aortic_root` (sinus of Valsalva), `ivc_diameter` | The report's value; PanEcho's units where they differ. |
-| Binary (0/1) | `reduced_ef_40` (EF < 40), `lvef_le_45`, `lvh_any` (both walls ≥ 1.1 cm), `lvh_modsev` (≥ 1.3), `rv_dysfunction` (`MHI VD fonction systolique` ≥ 1; −1 is missing), `rv_dilated` (RV basal ≥ 4.2), `rap_elevated` (≥ 8 mmHg), `lvot_obstruction` (4v² ≥ 20 mmHg; 10 positives in the whole export, left out of the config), `mv_stenosis` (area ≤ 1.5, mean gradient ≥ 5 or PHT ≥ 0.15 s), `as_present` / `as_severe` (ASE: area, mean gradient, peak velocity), `mr_modsev` / `tr_modsev` / `ar_modsev` / `pr_modsev` (referring grade ≥ 2; `0.5` and `Trace` are trace, dates are missing), `pericardial_effusion` (pericardium text; verify against a chart review), `shd_composite` (EchoNext's composite without its effusion component; an unmeasured component counts as absent) | The MHI - PanEcho mapping's cutoffs. |
-| Classification (PanEcho class order) | `lv_systolic_function` (EF ≥ 54 normal, ≤ 40 moderately/severely decreased, else mild), `lv_size` (LVIDd ≤ 5.2 / 6.4), `rv_size` (RV basal 4.2 / 5.0), `la_size` (LAVI 34 / 41, else LA dimension 4.0 / 4.6), `lv_diastolic_function` (grade 0 normal, grade 1 or indeterminate, grades 2 to 4), `av_stenosis` (none, mild/moderate, severe), `mr_grade` / `tr_grade` / `ar_grade` (none/trace ≤ 0.5, mild < 2, moderate/severe) | Class indices follow PanEcho's `tasks.pkl` order so the probe's classes compare with PanEcho's outputs. |
+| Binary (0/1) | `reduced_ef_40` (EF < 40), `lvef_le_45`, `lvh_any` (both walls ≥ 1.1 cm), `lvh_modsev` (≥ 1.3), `rv_dysfunction` (`MHI VD fonction systolique` ≥ 1; −1 is missing), `rv_dilated` (RV basal ≥ 4.2), `rap_elevated` (≥ 8 mmHg), `lvot_obstruction` (4v² ≥ 20 mmHg; 10 positives in the whole export, left out of the config), `mv_stenosis` (area ≤ 1.5, mean gradient ≥ 5 or PHT ≥ 0.15 s), `as_present` / `as_severe` (ASE: area, mean gradient, peak velocity), `mr_modsev` / `tr_modsev` / `ar_modsev` / `pr_modsev` (referring grade ≥ 2; `0.5` and `Trace` are trace, dates are missing), `shd_composite` (EchoNext's composite without its effusion component; an unmeasured component counts as absent) | The MHI - PanEcho mapping's cutoffs. |
+| From the report labels v2 | `bicuspid_av` (binary): `bav_label` as it is, per patient: every study of a patient with a bicuspid, unicuspid or quadricuspid aortic valve is 1, and every other study with aortic valve or conclusion text is 0; missing for a prosthesis and every study after a valve replacement, a patient whose statements are all hedged, and a report without aortic valve or conclusion text. `pericardial_effusion` (3 classes): `pe_class3`, 0 no effusion, 1 present but not significant, 2 significant (moderate or severe, largest measurement over 10 mm, or a haemodynamic effect); missing when neither the pericardium findings nor the conclusion mention the pericardium. `pericardial_effusion_significant` and `pericardial_effusion_present` (binary): `pe_significant` (class 2) and `pe_present` (class 1 or 2) | Read, never recomputed: the PI's rules, applied by `data/derive_report_labels.py` (an LLM judge over the report text). An unexpected value, or columns that disagree with each other, stop the build. `study_targets.csv` and `videos_with_targets.csv` also carry `bav_patient_conflict` (1 for a bicuspid patient who also has a tricuspid or denied report), not a target: drop those studies for a sensitivity analysis. PanEcho's matching heads are `AVStructure` and `pericardial-effusion` (mild or larger). |
+| Classification (PanEcho class order, except `pericardial_effusion`, above) | `lv_systolic_function` (EF ≥ 54 normal, ≤ 40 moderately/severely decreased, else mild), `lv_size` (LVIDd ≤ 5.2 / 6.4), `rv_size` (RV basal 4.2 / 5.0), `la_size` (LAVI 34 / 41, else LA dimension 4.0 / 4.6), `lv_diastolic_function` (grade 0 normal, grade 1 or indeterminate, grades 2 to 4), `av_stenosis` (none, mild/moderate, severe), `mr_grade` / `tr_grade` / `ar_grade` (none/trace ≤ 0.5, mild < 2, moderate/severe) | Class indices follow PanEcho's `tasks.pkl` order so the probe's classes compare with PanEcho's outputs. |
 
 A value a rule cannot decide stays empty and the probe masks it. The config for this target set
-is [`configs/eval/vitl/study_multitask_deepecho.yaml`](../configs/eval/vitl/study_multitask_deepecho.yaml).
+is [`configs/eval/vitl/study_multitask_deepecho.yaml`](../configs/eval/vitl/study_multitask_deepecho.yaml). It trains
+`pericardial_effusion` as a 3-class head and `bicuspid_av` as a binary one, and leaves out
+`pericardial_effusion_significant` and `pericardial_effusion_present`: their scores are the 3-class head's
+probability of class 2, and of class 1 or 2, in `val_predictions.csv`.
 
 ```bash
 python data/make_study_targets.py \
-    --reports /media/data1/ravram/DeepECHO/TTE_reports_concat/df_report_2006_2026_clean.parquet \
+    --reports /media/data1/ravram/DeepECHO/TTE_reports_concat/df_report_2006_2026_clean_labels_v2.parquet \
     --pacs /media/data1/datasets/echo/database_tte_2009_2024.csv \
     --videos <probe_manifests>/videos.csv --out-dir <targets_dir>
 ```

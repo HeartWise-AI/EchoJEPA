@@ -14,9 +14,14 @@ manifest the probe reads.
 
 Example:
     python data/make_study_targets.py \\
-        --reports /media/data1/ravram/DeepECHO/TTE_reports_concat/df_report_2006_2026_clean.parquet \\
+        --reports /media/data1/ravram/DeepECHO/TTE_reports_concat/df_report_2006_2026_clean_labels_v2.parquet \\
         --pacs /media/data1/datasets/echo/database_tte_2009_2024.csv \\
         --videos <probe_manifests>/videos.csv --out-dir <targets_dir>
+
+The bicuspid aortic valve and pericardial effusion targets are read, not derived, from the report labels v2 columns
+of `df_report_2006_2026_clean_labels_v2.parquet` (`data/derive_report_labels.py`); an export without them is refused.
+Targets built before the v2 labels (a binary text-derived `pericardial_effusion`) cannot be rebuilt by this version:
+that rule is in the git history.
 
 Writes `study_targets.csv` (one row per linked study), `videos_with_targets.csv` (with
 `--videos`) and `targets_info.json` (every target's task, rule, units and distribution per
@@ -26,7 +31,6 @@ split). The outputs hold study identifiers: keep them outside the repository.
 import argparse
 import json
 import os
-import re
 
 import numpy as np
 import pandas as pd
@@ -86,19 +90,56 @@ def diastolic_class(series):
     return out
 
 
-EFFUSION_ABSENT = re.compile(r"pas d['’]\s*[ée]panchement", re.IGNORECASE)
-EFFUSION_PRESENT = re.compile(r"[ée]panchement p[ée]ricardique\s+(?:l[ée]ger|minime|petit|mod[ée]r[ée]|moyen|important|"
-                              r"volumineux|abondant|s[ée]v[èe]re|circonf[ée]rentiel|localis[ée]|post[ée]rieur|ant[ée]rieur)",
-                              re.IGNORECASE)
+# Report labels v2 (`data/derive_report_labels.py`), read as they are. `bav_label` is per patient (every study of a
+# patient with a bicuspid, unicuspid or quadricuspid valve is 1) and already empty for a prosthesis and every study
+# after a valve replacement, for a patient with hedged statements only, and for a report without aortic valve or
+# conclusion text. `pe_class3`: 0 no effusion, 1 present but not significant, 2 significant (moderate or severe,
+# largest measurement over 10 mm, or a haemodynamic effect); empty when the pericardium is not mentioned.
+LABELS_V2 = ("bav_label", "bav_label_reason", "bav_patient_conflict", "pe_class3", "pe_significant", "pe_present")
+BAV_REASONS = {"bav_patient": 1.0, "negative": 0.0,
+               "prosthesis": np.nan, "uncertain_only": np.nan, "no_av_text": np.nan}   # masked by the labelling
+EFFUSION = {"none": 0, "present_not_significant": 1, "significant": 2}
 
 
-def pericardial_effusion(series):
-    """1 when the pericardium text names an effusion with a size or location, 0 when it says
-    there is none, missing otherwise (text-derived: verify against a chart review before use)."""
-    text = series.astype("string")
-    present = text.str.contains(EFFUSION_PRESENT, na=False)
-    absent = text.str.contains(EFFUSION_ABSENT, na=False) & ~present
-    return np.where(present, 1.0, np.where(absent, 0.0, np.nan))
+def labels_number(series):
+    """A v2 label column as numbers; a non-empty value that is not a number stops the build."""
+    value = pd.to_numeric(series, errors="coerce")
+    if (series.notna() & value.isna()).any():
+        raise ValueError(f"{series.name} holds values that are not numbers.")
+    return value.astype(float)
+
+
+def labels_flag(series):
+    """A True/False column, from a parquet (bool) or a CSV (text): anything else stops the build."""
+    text = series.astype("string").str.strip().str.lower()
+    flag = text.map({"true": True, "1": True, "1.0": True, "false": False, "0": False, "0.0": False})
+    if flag.isna().any():
+        raise ValueError(f"{series.name} holds values other than True and False.")
+    return flag.astype(bool)
+
+
+def check_labels_v2(r):
+    """Stop on an export without the v2 label columns, or with values these targets do not expect."""
+    missing = [c for c in LABELS_V2 if c not in r.columns]
+    if missing:
+        raise ValueError(f"The report export has no {missing}: these targets need the report labels v2 "
+                         "(df_report_2006_2026_clean_labels_v2.parquet, data/derive_report_labels.py).")
+    reason = r["bav_label_reason"].astype("string")
+    unknown = sorted(set(reason.dropna()) - set(BAV_REASONS))
+    if unknown or reason.isna().any():
+        raise ValueError(f"bav_label_reason has values these targets do not know: {unknown or ['<empty>']}.")
+    expected = reason.map(BAV_REASONS).astype(float)
+    bav = labels_number(r["bav_label"])
+    if not ((bav == expected) | (bav.isna() & expected.isna())).all():
+        raise ValueError("bav_label disagrees with bav_label_reason (or holds values other than 0, 1 and empty).")
+    pe = labels_number(r["pe_class3"])
+    if not (pe.isna() | pe.isin(list(EFFUSION.values()))).all():
+        raise ValueError("pe_class3 holds values other than 0, 1, 2 and empty.")
+    for column, derived in (("pe_significant", pe == 2), ("pe_present", pe >= 1)):
+        value = labels_number(r[column])
+        if not (value.isna() == pe.isna()).all() or not (value[pe.notna()] == derived[pe.notna()]).all():
+            raise ValueError(f"{column} disagrees with pe_class3.")
+    labels_flag(r["bav_patient_conflict"])
 
 
 def derive(r):
@@ -160,7 +201,8 @@ def derive(r):
     t["as_severe"] = binary(as_severe, as_known)
     for name, g in (("mr_modsev", mr), ("tr_modsev", tr), ("ar_modsev", ar), ("pr_modsev", pr)):
         t[name] = binary(g >= 2, g.notna())
-    t["pericardial_effusion"] = pericardial_effusion(r["Pericardium findings"])
+    check_labels_v2(r)
+    t["pericardial_effusion"] = labels_number(r["pe_class3"])         # 3 classes, see EFFUSION.
     # EchoNext's structural-heart-disease composite (without its effusion component): any of
     # EF <= 45, a wall >= 1.3 cm, AS mean gradient >= 20, moderate+ regurgitation, RV dysfunction
     # >= 2, PASP (RVSP) >= 45, TR peak gradient >= 32. As in EchoNext, a component that was not
@@ -192,6 +234,11 @@ def derive(r):
     t["mr_grade"] = regurg_class(mr)
     t["tr_grade"] = regurg_class(tr)
     t["ar_grade"] = regurg_class(ar)
+
+    # Added after the first target set: last, so the earlier columns keep their place in the outputs.
+    t["bicuspid_av"] = labels_number(r["bav_label"])
+    t["pericardial_effusion_significant"] = labels_number(r["pe_significant"])
+    t["pericardial_effusion_present"] = labels_number(r["pe_present"])
     return t
 
 
@@ -202,13 +249,13 @@ TASKS = {name: "regression" for name in (
 TASKS.update({name: "binary" for name in (
     "reduced_ef_40", "lvef_le_45", "lvh_any", "lvh_modsev", "rv_dysfunction", "rv_dilated", "rap_elevated",
     "lvot_obstruction", "mv_stenosis", "as_present", "as_severe", "mr_modsev", "tr_modsev", "ar_modsev", "pr_modsev",
-    "pericardial_effusion", "shd_composite")})
+    "bicuspid_av", "pericardial_effusion_significant", "pericardial_effusion_present", "shd_composite")})
 TASKS.update({name: "classification" for name in (
     "lv_systolic_function", "lv_size", "rv_size", "la_size", "lv_diastolic_function", "av_stenosis", "mr_grade",
-    "tr_grade", "ar_grade")})
+    "tr_grade", "ar_grade", "pericardial_effusion")})
 CLASSES = {"lv_systolic_function": THREE_WAY, "lv_size": THREE_WAY, "rv_size": THREE_WAY, "la_size": THREE_WAY,
            "lv_diastolic_function": DIASTOLIC, "av_stenosis": AV_STENOSIS, "mr_grade": REGURG, "tr_grade": REGURG,
-           "ar_grade": REGURG}
+           "ar_grade": REGURG, "pericardial_effusion": EFFUSION}
 UNITS = {"lvef": "%", "rvsp": "mmHg", "lvidd": "cm", "lvids": "cm", "ivsd": "cm", "lvpwd": "cm", "lvot_diameter": "cm",
          "la_dimension": "cm", "lavi": "mL/m2", "rv_basal_diameter": "cm", "tapse": "cm", "rv_s_prime": "cm/s",
          "av_peak_velocity": "m/s", "av_mean_gradient": "mmHg", "av_area": "cm2", "tr_peak_velocity": "m/s",
@@ -320,10 +367,15 @@ def main(argv=None):
     linked = link_studies(reports, pacs, args)
     targets = derive(linked)
     table = pd.concat([linked[["study_id", "accession"]].reset_index(drop=True), targets.reset_index(drop=True)], axis=1)
+    # Not a target: 1 for a bicuspid patient who also has a tricuspid or denied report, for a sensitivity analysis
+    # that drops those studies.
+    table["bav_patient_conflict"] = labels_flag(linked["bav_patient_conflict"]).astype(int).to_numpy()
     table.to_csv(os.path.join(args.out_dir, "study_targets.csv"), index=False)
     print(f"[write]  study_targets.csv: {len(table)} studies, {len(TASKS)} targets.")
     info = {"targets": describe(table), "tasks": TASKS, "classes": CLASSES, "units": UNITS,
             "sources": {"reports": os.path.basename(args.reports), "pacs": os.path.basename(args.pacs)}}
+    if "labels_v2_version" in linked.columns:
+        info["sources"]["labels_v2_version"] = sorted(linked["labels_v2_version"].dropna().astype(str).unique())
 
     if args.videos:
         videos = pd.read_csv(args.videos)
