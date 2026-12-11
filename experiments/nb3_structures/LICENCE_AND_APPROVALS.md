@@ -25,3 +25,10 @@ The Gemini API key is on a billing-enabled (paid) tier (Robert, 2026-12-11), so 
 Cap approved by Robert on 2026-12-11: **$75** for the full plan (1,400 calls; arms A, B, C). Each call is counted at
 $0.05 (coronary pilot: about $0.045); the script stops at the cap. Calls and token usage are logged in `calls.log`.
 Shared key: `~/.nanobanana3_key` (Robert's $2,000 total; the DeepCoro ARCADE pilot uses the same key).
+
+## Arm D (Phase 2 structure set) — 2026-12-11 14:50 ET
+
+- Robert, 2026-12-11 (session): "Please run and benchmark it" after the extended structure table (structures_v2.py) was
+  shown. Arm D = structures_v2 prompts on the 200 CAMUS test ED/ES frames, 1 run, 200 calls (~$10).
+- Cap raised from $75 to $90 for the whole pilot output folder (the runner counts every call in calls.log).
+- Same data rules: CAMUS public frames only; no MHI, no EchoNet / Stanford data.

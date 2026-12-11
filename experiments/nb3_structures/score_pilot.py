@@ -26,10 +26,11 @@ from skimage.measure import regionprops
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import common as C  # noqa: E402
+import structures_v2 as V2  # noqa: E402
 
 O = C.OUT
 F = f"{O}/figures"
-NAMES = list(C.PALETTE)
+NAMES = list(V2.PALETTE)  # pilot palette + Phase 2 colours (same indices for the pilot structures)
 SPACING = 0.308  # mm per pixel, every CAMUS frame (isotropic)
 MIN_BLOB = 300   # px (~28 mm²): smaller specks are anti-aliased edges, not structures
 RNG = np.random.default_rng(0)
@@ -117,14 +118,14 @@ def score_frames(frames):
         img, gt = C.frame_and_mask(row)
         sec = C.sector_mask(img)
         v3 = load_v3(row["frame_id"])
-        for arm in "ABC":
-            asked = C.VIEW_STRUCTURES[row["view"]] if arm == "A" else C.CAMUS3
+        for arm in "ABCD":
+            asked = {"A": C.VIEW_STRUCTURES[row["view"]], "D": V2.VIEW_STRUCTURES[row["view"]]}.get(arm, C.CAMUS3)
             labs = {}
             for rep in (0, 1):
                 rgb = load_pred(arm, row["frame_id"], rep, gt.shape)
                 if rgb is None:
                     continue
-                raw, unmatched = C.decode(rgb)
+                raw, unmatched = (V2.decode if arm == "D" else C.decode)(rgb)
                 lab = clean_labels(raw)
                 labs[rep] = lab
                 rec = dict(arm=arm, rep=rep, patient=row["patient"], view=row["view"], kind=row["kind"], frame_id=row["frame_id"],
@@ -180,7 +181,7 @@ def score_frames(frames):
 def ef_table(df, frames):
     ef_cfg = frames.groupby("patient").ef_cfg.first()  # CAMUS EF (2CH and 4CH cfgs carry the same patient EF)
     out = []
-    for arm in ("GT", "A", "B", "C", "L"):
+    for arm in ("GT", "A", "B", "C", "D", "L"):
         d = df[(df.arm == arm) & (df.rep == 0) & df.kind.isin(["ED", "ES"])].set_index(["patient", "view", "kind"])
         for p in ef_cfg.index:
             try:
@@ -228,10 +229,10 @@ def gallery(df, frames, arm, sub, title, fname, structures):
         img, gt = C.frame_and_mask(row)
         h = int(round(img.shape[0] * w / img.shape[1]))
         raw = np.stack([img] * 3, -1)
-        lab = clean_labels(C.decode(load_pred(arm, r.frame_id, int(r.rep), gt.shape))[0])
+        lab = clean_labels((V2.decode if arm == "D" else C.decode)(load_pred(arm, r.frame_id, int(r.rep), gt.shape))[0])
         pred = np.zeros(gt.shape + (3,), np.uint8)  # draw what is scored: decoded, cleaned labels
         for k, s in enumerate(NAMES):
-            pred[lab == k] = C.PALETTE[s]
+            pred[lab == k] = V2.PALETTE[s]
 
         def over(rgb):
             a = raw.copy()
@@ -258,7 +259,7 @@ def gallery(df, frames, arm, sub, title, fname, structures):
         y += t.height
     for k, s in enumerate(structures):
         x0, y0 = 8 + (k % 3) * 310, y + 6 + (k // 3) * 26
-        d.rectangle([x0, y0, x0 + 14, y0 + 14], fill=C.PALETTE[s])
+        d.rectangle([x0, y0, x0 + 14, y0 + 14], fill=V2.PALETTE[s])
         d.text((x0 + 20, y0), s.replace("_", " "), fill=(220, 220, 220), font=font)
     out.save(f"{F}/{fname}")
 
@@ -284,7 +285,7 @@ def main():
     # coronary calibration: ~$0.045 for 1,186 in + 1,120 image out + 2,467 thinking tokens
     res["spend_estimated_usd"] = round(0.045 * sum(tok.values()) / (1186 + 1120 + 2467), 2)
     secs = [c for c in calls if c.get("image")]
-    for arm in "ABCL":
+    for arm in "ABCDL":
         a0 = df[(df.arm == arm) & (df.rep == 0)]
         if not len(a0):
             continue
@@ -321,12 +322,13 @@ def main():
         r["unmatched_colour"] = boot(a0.unmatched_colour, a0.patient)
         r["frames_with_hallucination"] = boot(a0.n_hallucinated > 0, a0.patient)
         r["hallucinated_structures"] = pd.Series("|".join(a0.hallucinated.fillna("")).split("|")).replace("", np.nan).dropna().value_counts().to_dict()
-        if arm == "A":
+        if arm in "AD":
+            vs = (C if arm == "A" else V2).VIEW_STRUCTURES
             for s in V3_OF:
                 c = f"agree_v3_{s}"
                 if c in a0 and a0[c].notna().any():
                     r[f"dice_vs_localiser_v3_{s}_A4C"] = boot(a0[c], a0.patient)
-            for s in sorted(set(sum(C.VIEW_STRUCTURES.values(), []))):
+            for s in sorted(set(vs["A2C"] + vs["A4C"])):
                 if f"present_{s}" in a0:
                     r[f"drawn_{s}"] = boot(a0[f"present_{s}"].astype(float), a0.patient)
         p = pairs[pairs.arm == arm] if len(pairs) else pairs
@@ -350,23 +352,24 @@ def main():
     json.dump(res, open(f"{O}/results.json", "w"), indent=1, default=str)
 
     # galleries: mean Dice over the CAMUS structures scored for that arm, run 0, ED/ES frames
-    for arm in "ABC":
+    for arm in "ABCD":
         a0 = df[(df.arm == arm) & (df.rep == 0) & df.kind.isin(["ED", "ES"])].copy()
         cols = [c for c in ("dice_left_ventricle", "dice_lv_myocardium", "dice_left_atrium") if c in a0 and a0[c].notna().any()]
         if len(a0) < 8:
             continue
         a0["score"] = a0[cols].mean(axis=1)
         a0 = a0.sort_values("score")
-        st = C.CAMUS3 if arm != "A" else C.VIEW_STRUCTURES["A4C"]
+        st = {"A": C.VIEW_STRUCTURES["A4C"], "D": V2.VIEW_STRUCTURES["A4C"]}.get(arm, C.CAMUS3)
         n = len(a0)
         gallery(df, frames, arm, a0.tail(4)[::-1], f"Nano Banana 3, arm {arm}: best 4 of {n} (mean Dice of {', '.join(c[5:] for c in cols)})", f"{arm}_best.png", st)
         gallery(df, frames, arm, a0.iloc[n // 2 - 2: n // 2 + 2], f"Nano Banana 3, arm {arm}: median 4 of {n}", f"{arm}_median.png", st)
         gallery(df, frames, arm, a0.head(4), f"Nano Banana 3, arm {arm}: worst 4 of {n}", f"{arm}_worst.png", st)
-        if arm == "A":
+        if arm in "AD":
+            vs = (C if arm == "A" else V2).VIEW_STRUCTURES
             for v in ("A2C", "A4C"):
                 av = a0[a0.view == v]
-                gallery(df, frames, arm, av.tail(4)[::-1], f"Nano Banana 3, arm A {v}: best 4 of {len(av)}", f"A_{v}_best.png", C.VIEW_STRUCTURES[v])
-                gallery(df, frames, arm, av.head(4), f"Nano Banana 3, arm A {v}: worst 4 of {len(av)}", f"A_{v}_worst.png", C.VIEW_STRUCTURES[v])
+                gallery(df, frames, arm, av.tail(4)[::-1], f"Nano Banana 3, arm {arm} {v}: best 4 of {len(av)}", f"{arm}_{v}_best.png", vs[v])
+                gallery(df, frames, arm, av.head(4), f"Nano Banana 3, arm {arm} {v}: worst 4 of {len(av)}", f"{arm}_{v}_worst.png", vs[v])
     print(json.dumps(res, indent=1, default=str))
 
 

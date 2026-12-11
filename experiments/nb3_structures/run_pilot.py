@@ -31,7 +31,8 @@ import requests
 from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import common as C  # noqa: E402
+import common as C
+import structures_v2 as V2  # noqa: E402
 
 URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-nano-banana-3:generateContent"
 PER_CALL = 0.05
@@ -53,6 +54,8 @@ def jobs_for(frames, arms):
         j += [("B", r, row) for r in (0, 1) for row in frames.to_dict("records")]
     if "C" in arms:
         j += [("C", 0, row) for row in edes.to_dict("records")]
+    if "D" in arms:  # Phase 2 structure set (structures_v2), run 2026-12-11 at Robert's request
+        j += [("D", 0, row) for row in edes.to_dict("records")]
     return j
 
 
@@ -106,8 +109,13 @@ def main(argv=None):
                 return
             state["new"] += 1
         img, _ = C.frame_and_mask(row)
-        structures = C.VIEW_STRUCTURES[row["view"]] if arm == "A" else C.CAMUS3
-        parts = (few if arm == "C" else []) + [{"text": C.prompt(row["view"], structures)},
+        if arm == "D":
+            structures = V2.VIEW_STRUCTURES[row["view"]]
+            text = V2.prompt(row["view"], structures)
+        else:
+            structures = C.VIEW_STRUCTURES[row["view"]] if arm == "A" else C.CAMUS3
+            text = C.prompt(row["view"], structures)
+        parts = (few if arm == "C" else []) + [{"text": text},
                                               {"inline_data": {"mime_type": "image/png", "data": png_b64(img)}}]
         body = {"contents": [{"parts": parts}], "generationConfig": {"responseModalities": ["IMAGE", "TEXT"]}}
         meta = {"arm": arm, "rep": rep, "frame_id": row["frame_id"], "structures": structures}
