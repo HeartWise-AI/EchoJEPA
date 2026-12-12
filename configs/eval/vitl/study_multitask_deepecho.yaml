@@ -1,9 +1,10 @@
 # configs/eval/vitl/study_multitask_deepecho.yaml
 #
 # Study-level multi-task probe on the DeepECHO report targets: every TTE study is read as a
-# bag of its videos and the probe predicts the 44 targets that `data/make_study_targets.py`
-# derives from the cleaned report export (regression in the report's units, PanEcho-aligned
-# classes, EchoNext's SHD composite). The manifest is `videos_with_targets.csv`, the issue #6
+# bag of its videos and the probe predicts 45 of the targets that `data/make_study_targets.py`
+# derives from the cleaned report export and its report labels v2 (regression in the report's units,
+# PanEcho-aligned classes, EchoNext's SHD composite, the 3-class pericardial effusion and the
+# bicuspid aortic valve). The manifest is `videos_with_targets.csv`, the issue #6
 # `videos.csv` joined with the targets: one row per video with `video_path`, `study_id`,
 # `patient_id`, `view`, `split` and one column per target (empty where the report has none;
 # the probe masks those).
@@ -123,7 +124,7 @@ experiment:
       - tr_modsev
       - ar_modsev
       - pr_modsev
-      - pericardial_effusion
+      - bicuspid_av
       - shd_composite
       # classification (PanEcho class order)
       - lv_systolic_function
@@ -135,6 +136,7 @@ experiment:
       - mr_grade
       - tr_grade
       - ar_grade
+      - pericardial_effusion                      # 3 classes: none, present, significant (report labels v2).
     head_task:
       lvef: regression
       rvsp: regression
@@ -169,7 +171,7 @@ experiment:
       tr_modsev: binary
       ar_modsev: binary
       pr_modsev: binary
-      pericardial_effusion: binary
+      bicuspid_av: binary
       shd_composite: binary
       lv_systolic_function: classification
       lv_size: classification
@@ -180,6 +182,7 @@ experiment:
       mr_grade: classification
       tr_grade: classification
       ar_grade: classification
+      pericardial_effusion: classification
     head_structure:                               # classes of the classification heads; 1 elsewhere.
       lv_systolic_function: 3
       lv_size: 3
@@ -190,6 +193,7 @@ experiment:
       mr_grade: 3
       tr_grade: 3
       ar_grade: 3
+      pericardial_effusion: 3
     loss_structure: {}                            # defaults: huber / bce / ce.
     head_weights:                                 # the EF-related heads count double; the rest 1.
       lvef: 2.0

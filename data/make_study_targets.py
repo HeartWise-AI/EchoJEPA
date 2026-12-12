@@ -14,19 +14,32 @@ manifest the probe reads.
 
 Example:
     python data/make_study_targets.py \\
-        --reports /media/data1/ravram/DeepECHO/TTE_reports_concat/df_report_2006_2026_clean.parquet \\
+        --reports /media/data1/ravram/DeepECHO/TTE_reports_concat/df_report_2006_2026_clean_labels_v2.parquet \\
         --pacs /media/data1/datasets/echo/database_tte_2009_2024.csv \\
         --videos <probe_manifests>/videos.csv --out-dir <targets_dir>
+
+The bicuspid aortic valve and pericardial effusion targets are read, not derived, from the report labels v2 columns
+of `df_report_2006_2026_clean_labels_v2.parquet` (`data/derive_report_labels.py`); an export without them is refused.
+Targets built before the v2 labels (a binary text-derived `pericardial_effusion`) cannot be rebuilt by this version:
+that rule is in the git history.
 
 Writes `study_targets.csv` (one row per linked study), `videos_with_targets.csv` (with
 `--videos`) and `targets_info.json` (every target's task, rule, units and distribution per
 split). The outputs hold study identifiers: keep them outside the repository.
+
+The outputs are one build: they are written to a staging folder inside `--out-dir` and only then moved into place,
+`targets_info.json` last, with the sha256 of the CSVs it belongs to. A build that stops early leaves the previous
+outputs as they were; one that stops while moving leaves no `targets_info.json`, so an incomplete set is visible.
+A lock file in `--out-dir` refuses a second build into the same folder while one is running.
 """
 
 import argparse
+import contextlib
+import hashlib
 import json
 import os
-import re
+import shutil
+import tempfile
 
 import numpy as np
 import pandas as pd
@@ -86,19 +99,56 @@ def diastolic_class(series):
     return out
 
 
-EFFUSION_ABSENT = re.compile(r"pas d['’]\s*[ée]panchement", re.IGNORECASE)
-EFFUSION_PRESENT = re.compile(r"[ée]panchement p[ée]ricardique\s+(?:l[ée]ger|minime|petit|mod[ée]r[ée]|moyen|important|"
-                              r"volumineux|abondant|s[ée]v[èe]re|circonf[ée]rentiel|localis[ée]|post[ée]rieur|ant[ée]rieur)",
-                              re.IGNORECASE)
+# Report labels v2 (`data/derive_report_labels.py`), read as they are. `bav_label` is per patient (every study of a
+# patient with a bicuspid, unicuspid or quadricuspid valve is 1) and already empty for a prosthesis and every study
+# after a valve replacement, for a patient with hedged statements only, and for a report without aortic valve or
+# conclusion text. `pe_class3`: 0 no effusion, 1 present but not significant, 2 significant (moderate or severe,
+# largest measurement over 10 mm, or a haemodynamic effect); empty when the pericardium is not mentioned.
+LABELS_V2 = ("bav_label", "bav_label_reason", "bav_patient_conflict", "pe_class3", "pe_significant", "pe_present")
+BAV_REASONS = {"bav_patient": 1.0, "negative": 0.0,
+               "prosthesis": np.nan, "uncertain_only": np.nan, "no_av_text": np.nan}   # masked by the labelling
+EFFUSION = {"none": 0, "present_not_significant": 1, "significant": 2}
 
 
-def pericardial_effusion(series):
-    """1 when the pericardium text names an effusion with a size or location, 0 when it says
-    there is none, missing otherwise (text-derived: verify against a chart review before use)."""
-    text = series.astype("string")
-    present = text.str.contains(EFFUSION_PRESENT, na=False)
-    absent = text.str.contains(EFFUSION_ABSENT, na=False) & ~present
-    return np.where(present, 1.0, np.where(absent, 0.0, np.nan))
+def labels_number(series):
+    """A v2 label column as numbers; a non-empty value that is not a number stops the build."""
+    value = pd.to_numeric(series, errors="coerce")
+    if (series.notna() & value.isna()).any():
+        raise ValueError(f"{series.name} holds values that are not numbers.")
+    return value.astype(float)
+
+
+def labels_flag(series):
+    """A True/False column, from a parquet (bool) or a CSV (text): anything else stops the build."""
+    text = series.astype("string").str.strip().str.lower()
+    flag = text.map({"true": True, "1": True, "1.0": True, "false": False, "0": False, "0.0": False})
+    if flag.isna().any():
+        raise ValueError(f"{series.name} holds values other than True and False.")
+    return flag.astype(bool)
+
+
+def check_labels_v2(r):
+    """Stop on an export without the v2 label columns, or with values these targets do not expect."""
+    missing = [c for c in LABELS_V2 if c not in r.columns]
+    if missing:
+        raise ValueError(f"The report export has no {missing}: these targets need the report labels v2 "
+                         "(df_report_2006_2026_clean_labels_v2.parquet, data/derive_report_labels.py).")
+    reason = r["bav_label_reason"].astype("string")
+    unknown = sorted(set(reason.dropna()) - set(BAV_REASONS))
+    if unknown or reason.isna().any():
+        raise ValueError(f"bav_label_reason has values these targets do not know: {unknown or ['<empty>']}.")
+    expected = reason.map(BAV_REASONS).astype(float)
+    bav = labels_number(r["bav_label"])
+    if not ((bav == expected) | (bav.isna() & expected.isna())).all():
+        raise ValueError("bav_label disagrees with bav_label_reason (or holds values other than 0, 1 and empty).")
+    pe = labels_number(r["pe_class3"])
+    if not (pe.isna() | pe.isin(list(EFFUSION.values()))).all():
+        raise ValueError("pe_class3 holds values other than 0, 1, 2 and empty.")
+    for column, derived in (("pe_significant", pe == 2), ("pe_present", pe >= 1)):
+        value = labels_number(r[column])
+        if not (value.isna() == pe.isna()).all() or not (value[pe.notna()] == derived[pe.notna()]).all():
+            raise ValueError(f"{column} disagrees with pe_class3.")
+    labels_flag(r["bav_patient_conflict"])
 
 
 def derive(r):
@@ -160,7 +210,8 @@ def derive(r):
     t["as_severe"] = binary(as_severe, as_known)
     for name, g in (("mr_modsev", mr), ("tr_modsev", tr), ("ar_modsev", ar), ("pr_modsev", pr)):
         t[name] = binary(g >= 2, g.notna())
-    t["pericardial_effusion"] = pericardial_effusion(r["Pericardium findings"])
+    check_labels_v2(r)
+    t["pericardial_effusion"] = labels_number(r["pe_class3"])         # 3 classes, see EFFUSION.
     # EchoNext's structural-heart-disease composite (without its effusion component): any of
     # EF <= 45, a wall >= 1.3 cm, AS mean gradient >= 20, moderate+ regurgitation, RV dysfunction
     # >= 2, PASP (RVSP) >= 45, TR peak gradient >= 32. As in EchoNext, a component that was not
@@ -192,6 +243,11 @@ def derive(r):
     t["mr_grade"] = regurg_class(mr)
     t["tr_grade"] = regurg_class(tr)
     t["ar_grade"] = regurg_class(ar)
+
+    # Added after the first target set: last, so the earlier columns keep their place in the outputs.
+    t["bicuspid_av"] = labels_number(r["bav_label"])
+    t["pericardial_effusion_significant"] = labels_number(r["pe_significant"])
+    t["pericardial_effusion_present"] = labels_number(r["pe_present"])
     return t
 
 
@@ -202,13 +258,13 @@ TASKS = {name: "regression" for name in (
 TASKS.update({name: "binary" for name in (
     "reduced_ef_40", "lvef_le_45", "lvh_any", "lvh_modsev", "rv_dysfunction", "rv_dilated", "rap_elevated",
     "lvot_obstruction", "mv_stenosis", "as_present", "as_severe", "mr_modsev", "tr_modsev", "ar_modsev", "pr_modsev",
-    "pericardial_effusion", "shd_composite")})
+    "bicuspid_av", "pericardial_effusion_significant", "pericardial_effusion_present", "shd_composite")})
 TASKS.update({name: "classification" for name in (
     "lv_systolic_function", "lv_size", "rv_size", "la_size", "lv_diastolic_function", "av_stenosis", "mr_grade",
-    "tr_grade", "ar_grade")})
+    "tr_grade", "ar_grade", "pericardial_effusion")})
 CLASSES = {"lv_systolic_function": THREE_WAY, "lv_size": THREE_WAY, "rv_size": THREE_WAY, "la_size": THREE_WAY,
            "lv_diastolic_function": DIASTOLIC, "av_stenosis": AV_STENOSIS, "mr_grade": REGURG, "tr_grade": REGURG,
-           "ar_grade": REGURG}
+           "ar_grade": REGURG, "pericardial_effusion": EFFUSION}
 UNITS = {"lvef": "%", "rvsp": "mmHg", "lvidd": "cm", "lvids": "cm", "ivsd": "cm", "lvpwd": "cm", "lvot_diameter": "cm",
          "la_dimension": "cm", "lavi": "mL/m2", "rv_basal_diameter": "cm", "tapse": "cm", "rv_s_prime": "cm/s",
          "av_peak_velocity": "m/s", "av_mean_gradient": "mmHg", "av_area": "cm2", "tr_peak_velocity": "m/s",
@@ -311,19 +367,82 @@ def link_studies(reports, pacs, args):
     return linked
 
 
+OUTPUTS = ("study_targets.csv", "videos_with_targets.csv")    # CSVs of one build; targets_info.json describes them.
+INFO = "targets_info.json"
+LOCK = ".make_study_targets.lock"
+
+
+@contextlib.contextmanager
+def build_lock(out_dir):
+    """Hold `out_dir`'s lock for one build; refuse when another build holds it."""
+    path = os.path.join(out_dir, LOCK)
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        raise RuntimeError(f"another build is writing to {out_dir} ({LOCK} exists); if none is running, "
+                           f"delete {path} and run again.") from None
+    try:
+        os.write(fd, f"{os.getpid()}\n".encode())
+        os.close(fd)
+        yield
+    finally:
+        os.remove(path)
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def publish(stage, out_dir, info):
+    """Move a staged build into `out_dir`: the old `targets_info.json` goes first and the new one comes last, with the
+    CSVs' checksums, so the folder never pairs one build's description with another build's tables. A CSV the build
+    did not write (`videos_with_targets.csv` without `--videos`) is removed rather than left from an earlier build."""
+    written = [name for name in OUTPUTS if os.path.exists(os.path.join(stage, name))]
+    info["files"] = {name: sha256(os.path.join(stage, name)) for name in written}
+    with open(os.path.join(stage, INFO), "w") as f:
+        json.dump(info, f, indent=2)
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(os.path.join(out_dir, INFO))
+    for name in OUTPUTS:
+        if name in written:
+            os.replace(os.path.join(stage, name), os.path.join(out_dir, name))
+        elif os.path.exists(os.path.join(out_dir, name)):
+            os.remove(os.path.join(out_dir, name))
+            print(f"[write]  removed {name} of an earlier build (this build has no --videos).")
+    os.replace(os.path.join(stage, INFO), os.path.join(out_dir, INFO))
+
+
 def main(argv=None):
     args = parse_args(argv)
     ensure_outside_repo(args.out_dir, "--out-dir")
     os.makedirs(args.out_dir, exist_ok=True)
+    with build_lock(args.out_dir):
+        stage = tempfile.mkdtemp(prefix=".staging-", dir=args.out_dir)
+        try:
+            build(args, stage)
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+
+
+def build(args, stage):
     reports = read_reports(args.reports, args)
     pacs = pd.read_csv(args.pacs, dtype=str, usecols=[args.pacs_accession_col, args.pacs_study_col, args.pacs_patient_col])
     linked = link_studies(reports, pacs, args)
     targets = derive(linked)
     table = pd.concat([linked[["study_id", "accession"]].reset_index(drop=True), targets.reset_index(drop=True)], axis=1)
-    table.to_csv(os.path.join(args.out_dir, "study_targets.csv"), index=False)
+    # Not a target: 1 for a bicuspid patient who also has a tricuspid or denied report, for a sensitivity analysis
+    # that drops those studies.
+    table["bav_patient_conflict"] = labels_flag(linked["bav_patient_conflict"]).astype(int).to_numpy()
+    table.to_csv(os.path.join(stage, "study_targets.csv"), index=False)
     print(f"[write]  study_targets.csv: {len(table)} studies, {len(TASKS)} targets.")
     info = {"targets": describe(table), "tasks": TASKS, "classes": CLASSES, "units": UNITS,
             "sources": {"reports": os.path.basename(args.reports), "pacs": os.path.basename(args.pacs)}}
+    if "labels_v2_version" in linked.columns:
+        info["sources"]["labels_v2_version"] = sorted(linked["labels_v2_version"].dropna().astype(str).unique())
 
     if args.videos:
         videos = pd.read_csv(args.videos)
@@ -334,15 +453,14 @@ def main(argv=None):
         with_targets = merged[list(TASKS)].notna().any(axis=1)
         print(f"[videos] {len(videos)} videos in {videos[args.study_col].nunique()} studies; "
               f"{int(with_targets.sum())} videos ({merged.loc[with_targets, args.study_col].nunique()} studies) have at least one target.")
-        merged.to_csv(os.path.join(args.out_dir, "videos_with_targets.csv"), index=False)
+        merged.to_csv(os.path.join(stage, "videos_with_targets.csv"), index=False)
         per_study = merged.drop_duplicates(args.study_col)
         if args.split_col in per_study.columns:
             info["splits"] = {str(split): describe(rows) for split, rows in per_study.groupby(args.split_col)}
         else:
             info["splits"] = {"all": describe(per_study)}
-    with open(os.path.join(args.out_dir, "targets_info.json"), "w") as f:
-        json.dump(info, f, indent=2)
-    print(f"[write]  targets_info.json")
+    publish(stage, args.out_dir, info)
+    print(f"[write]  {INFO}, in {args.out_dir}")
 
 
 if __name__ == "__main__":
