@@ -25,11 +25,11 @@ stratum; only its clips can be drawn) with `--quotas` naming strata. The draw wr
 `prepare` keeps each stratum's quota. `prepare --no-prefill` leaves every clip without a prefill (the reviewer sees no
 predicted view); `picked_clips.csv` still holds the predicted view.
 
-`draw` takes train-split clips of imaging modes (B-mode and color Doppler), never a still, a listed patient or a listed
-clip, and at most one clip per patient. It draws more than the set needs, because the screen removes some. `prepare`
-keeps only what the calibrated screen keeps, leaves out GE 3D and multi-panel image codes as the pilot does, checks the
-files still hold what the screen read, and writes the upload folder. Every file holding paths stays in DIR, outside the
-repository; the console shows counts only.
+`draw` takes train-split clips (or, with `--splits val`, validation-split clips for a held-out set) of imaging modes
+(B-mode and color Doppler), never a still, a listed patient or a listed clip, and at most one clip per patient. It
+draws more than the set needs, because the screen removes some. `prepare` keeps only what the calibrated screen keeps,
+leaves out GE 3D and multi-panel image codes as the pilot does, checks the files still hold what the screen read, and
+writes the upload folder. Every file holding paths stays in DIR, outside the repository; the console shows counts only.
 """
 
 import argparse
@@ -102,10 +102,16 @@ def excluded_clips(paths, inputs):
     return excluded
 
 
-def eligible_clips(every, excluded_patients, excluded_tails):
-    """The train-split clips the set may hold. The pilot's metadata rule decides, without what only the caption review
-    needs: color Doppler and `OTHER` stay, and a clip whose mode is unknown or that is a still does not."""
-    clips = every[every.split == "train"].copy()
+SPLITS = ("train", "val")  # a draw may take these patient splits; the test split never.
+
+
+def eligible_clips(every, excluded_patients, excluded_tails, splits=("train",)):
+    """The clips of the `splits` (train by default) the set may hold. The pilot's metadata rule decides, without what
+    only the caption review needs: color Doppler and `OTHER` stay, and a clip whose mode is unknown or that is a still
+    does not."""
+    if not splits or set(splits) - set(SPLITS):
+        raise SystemExit(f"A draw takes clips of the {' or '.join(SPLITS)} split only.")
+    clips = every[every.split.isin(list(splits))].copy()
     clips["patient_id"], clips["study_id"] = normalize_id(clips.patient_id), normalize_id(clips.study_id)
     reasons = rp.clip_rule(clips).str.split(";")
     fails = reasons.map(lambda found: bool({"acquisition", "few_frames"} & set(found)))
@@ -169,7 +175,7 @@ def draw(args):
     built_at = rp.manifest_build(args.videos, columns, inputs)
     every = inputs.parquet(args.videos, columns=columns)
     clips = eligible_clips(every, rp.excluded_patients(args.exclude_patients, inputs),
-                           excluded_clips(args.exclude_clips, inputs))
+                           excluded_clips(args.exclude_clips, inputs), splits=args.splits)
     by, pool = "view", clips
     if args.strata is not None:
         if args.quotas is None:
@@ -195,7 +201,8 @@ def draw(args):
             ["global_key", "stratum"]].to_csv(index=False))
     inputs.check(*outputs)
     record = {"created_utc": _now(), "code_commit": git_commit(), "code_sha256": clip_screen.code_sha256(__file__),
-              "seed": args.seed, "quotas": target, "drawn": {k: int(n) for k, n in drawn[by].value_counts().items()},
+              "seed": args.seed, "splits": list(args.splits), "quotas": target,
+              "drawn": {k: int(n) for k, n in drawn[by].value_counts().items()},
               "reference_clips": int(len(reference)), "manifest_commit": built_at,
               "inputs": {os.path.abspath(p): inputs.digest(p)
                          for p in (args.videos, *args.exclude_patients, *args.exclude_clips,
@@ -331,6 +338,9 @@ def main(argv=None):
     d.add_argument("--quotas", help="a JSON object {view: clips} in place of the first batch's 400 PSAX, 200 "
                                     "PLAX_ZOOM and 400 spread over the other classes ({stratum: clips} with --strata)")
     d.add_argument("--strata", help="a parquet or CSV with video_path and stratum: draw only these clips, by stratum")
+    d.add_argument("--splits", nargs="+", default=["train"], choices=SPLITS,
+                   help="the patient split to draw from, one per draw (default train; a held-out set may take val; "
+                        "never test)")
     p = sub.add_parser("prepare", help="the upload folder of the clips the screen keeps")
     p.add_argument("--out-dir", required=True, help="the folder of `draw`")
     p.add_argument("--flags", required=True, help="clip_screen.py flag output")
@@ -344,6 +354,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command == "prepare" and args.batch_number is not None and args.batch_number < 2:
         parser.error("--batch-number is 2 or more: the first batch has none")
+    if args.command == "draw" and len(args.splits) != 1:
+        parser.error("--splits takes one split: a draw is of one split (run one draw per split)")
     if args.command == "draw":
         draw(args)
     else:

@@ -83,6 +83,13 @@ class TestEligible(unittest.TestCase):
     def test_only_the_train_split(self):
         self.assertEqual(self.kept([{"split": "test"}, {"split": "val"}, {}]), ["p2"])
 
+    def test_a_held_out_draw_may_take_the_validation_split_but_never_test(self):
+        rows = manifest([{"split": "test"}, {"split": "val"}, {}])
+        self.assertEqual(list(vl.eligible_clips(rows, set(), set(), splits=("val",)).patient_id), ["p1"])
+        for bad in (("test",), ("val", "test"), ()):
+            with self.assertRaisesRegex(SystemExit, "split"):
+                vl.eligible_clips(rows, set(), set(), splits=bad)
+
     def test_no_still_no_unknown_mode_and_no_clip_without_a_view(self):
         self.assertEqual(self.kept([{"n_frames": 3}, {"acq_category": "unknown"}, {"view": None}, {}]), ["p3"])
 
@@ -320,6 +327,26 @@ class TestStrataDraw(unittest.TestCase):
         record = json.loads((out / vl.RECORD).read_text())
         self.assertEqual(record["by"], "stratum")
         self.assertEqual(record["eligible"], {"S1": {"clips": 8, "patients": 8}, "S2": {"clips": 6, "patients": 6}})
+
+    def test_a_validation_split_draw_records_its_split(self):
+        self.clips.loc[self.clips.index[:8], "split"] = "val"
+        self.clips.to_parquet(self.root / "videos.parquet")
+        (self.root / "quotas.json").write_text(json.dumps({"S1": 2}))
+        out = self.run_draw("--splits", "val")
+        drawn = pd.read_csv(out / "shortlist_clips.csv", dtype=str)
+        self.assertTrue(set(drawn.video_path) <= set(self.clips.video_path[:8]))
+        self.assertEqual(json.loads((out / vl.RECORD).read_text())["splits"], ["val"])
+
+    def test_the_test_split_is_refused_on_the_command_line(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.run_draw("--splits", "test")
+
+    def test_a_draw_takes_one_split(self):
+        stderr = io.StringIO()
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(stderr):
+            self.run_draw("--splits", "train", "val")
+        self.assertIn("one split", stderr.getvalue())
+        self.assertFalse((self.root / "draw").exists())
 
     def test_strata_need_quotas_by_stratum(self):
         (self.root / "quotas.json").write_text(json.dumps({"A4C": 2}))
