@@ -476,6 +476,68 @@ class TestBicuspidPatientMasks(unittest.TestCase):
                          {"was_1": 0, "was_0": 1, "was_empty": 0, "total": 1})
 
 
+class TestAlwaysMaskedReasons(unittest.TestCase):
+    """Labels v2.1 reasons `ross` and `transplant`: always empty, never a `--bicuspid-negative-reasons` choice; an
+    export without them builds as before."""
+
+    BAV = {"bav_patient": True}
+    ROWS = [{"bav_label": 1.0, "bav_label_reason": "bav_patient", **BAV},
+            {"bav_label_reason": "ross", **BAV},
+            {"bav_label_reason": "transplant", "bav_patient": False},
+            {"bav_label_reason": "no_av_text", "bav_patient": False},
+            {"bav_label_reason": "no_av_text", **BAV},
+            {"bav_label_reason": "prosthesis", "bav_patient": False},
+            {"bav_label": 0.0, "bav_label_reason": "negative", "bav_patient": False}]
+    SPLITS = ["train"] * 4 + ["val"] * 3
+    FINAL = ["--bicuspid-negative-reasons", "uncertain_only,no_av_text", "--bicuspid-keep-bav-patient-masked"]
+
+    def test_the_reasons_are_known_but_not_a_negative_choice(self):
+        self.assertEqual(mst.MASKED_BAV_REASONS, ("prosthesis", "uncertain_only", "no_av_text"))
+        self.assertEqual(mst.ALWAYS_MASKED_BAV_REASONS, ("ross", "transplant"))
+        self.assertTrue(all(np.isnan(mst.BAV_REASONS[r]) for r in mst.ALWAYS_MASKED_BAV_REASONS))
+        for reason in mst.ALWAYS_MASKED_BAV_REASONS:
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                mst.parse_args(["--reports", "r", "--pacs", "p", "--out-dir", "o", "--bicuspid-negative-reasons", reason])
+            with self.assertRaises(ValueError):
+                mst.bicuspid_rule(pd.DataFrame([report(**row) for row in self.ROWS]), (reason,))
+
+    def test_they_stay_empty_under_every_option(self):
+        r = pd.DataFrame([report(**row) for row in self.ROWS])
+        for reasons in [(), ("no_av_text",), mst.MASKED_BAV_REASONS]:
+            for keep in ([False, True] if reasons else [False]):
+                for conflict in (False, True):
+                    t = mst.bicuspid_rule(r, reasons, keep, conflict)
+                    self.assertTrue(t.bicuspid_av.iloc[1:3].isna().all(), (reasons, keep, conflict))
+                    self.assertTrue(t.default_reason.iloc[1:3].isna().all())
+        t = mst.derive(r, ("uncertain_only", "no_av_text"), True, False)
+        self.assertEqual(t.bicuspid_av.fillna(-1).tolist(), [1.0, -1, -1, 0.0, -1, -1, 0.0])
+
+    def test_a_reason_must_still_match_its_label(self):
+        bad = pd.DataFrame([report(**{"bav_label": 0.0, "bav_label_reason": "ross"})])
+        with self.assertRaises(ValueError):
+            mst.derive(bad)
+
+    def test_the_final_rule_build_records_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            info, files = build_outputs(tmp, "final", self.ROWS, self.SPLITS, self.FINAL)
+        table = pd.read_csv(io.BytesIO(files["study_targets.csv"]), dtype={"study_id": str})
+        self.assertEqual(table.bicuspid_av.fillna(-1).tolist(), [1.0, -1, -1, 0.0, -1, -1, 0.0])
+        self.assertEqual(table.bicuspid_av_masked_by.fillna("").tolist(), ["", "", "", "", "bav_patient", "", ""])
+        rule = info["bicuspid_av_rule"]
+        self.assertEqual(rule["masked_reasons"], ["prosthesis"])
+        self.assertEqual(rule["always_masked_reasons"], ["ross", "transplant"])
+        self.assertEqual(rule["always_masked_studies"], {"ross": 1, "transplant": 1, "total": 2})
+        self.assertEqual(rule["always_masked_studies_per_split"],
+                         {"train": {"ross": 1, "transplant": 1, "total": 2}, "val": {"ross": 0, "transplant": 0, "total": 0}})
+
+    def test_an_export_without_them_builds_as_before(self):
+        rows = [row for row in self.ROWS if row["bav_label_reason"] not in mst.ALWAYS_MASKED_BAV_REASONS]
+        with tempfile.TemporaryDirectory() as tmp:
+            info, _ = build_outputs(tmp, "v2", rows, ["train"] * 3 + ["val"] * 2, self.FINAL)
+        self.assertNotIn("always_masked_reasons", info["bicuspid_av_rule"])
+        self.assertFalse(any(k.startswith("always_masked") for k in info["bicuspid_av_rule"]))
+
+
 class TestReading(unittest.TestCase):
 
     def test_a_csv_keeps_its_identifiers_as_written(self):
