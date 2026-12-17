@@ -84,6 +84,88 @@ class TestVJEPA21EvalEncoder(QuietLogs):
             self.load(checkpoint_key="ema_encoder")
 
 
+class TestMetaReleaseLayout(QuietLogs):
+    """Meta's released V-JEPA 2.1 checkpoints (`vjepa2_1_vitb_dist_vitG_384.pt` and the other 2.1 files) store the
+    EMA encoder under `ema_encoder`, not `target_encoder`, next to the online `encoder` and a predictor built for
+    another teacher width. The probe encoder and the token cache must read `ema_encoder` only when the config names
+    it, strictly, and never fall back to another entry."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        torch.manual_seed(0)
+        self.ema, _ = init_video_model(
+            torch.device("cpu"), model_name="vit_tiny", crop_size=32, max_num_frames=4, pred_depth=4,
+            pred_embed_dim=96, use_mask_tokens=True, return_all_tokens=True, **OPTIONS,
+        )
+        torch.manual_seed(1)
+        online, _ = init_video_model(
+            torch.device("cpu"), model_name="vit_tiny", crop_size=32, max_num_frames=4, pred_depth=4,
+            pred_embed_dim=96, use_mask_tokens=True, return_all_tokens=True, **OPTIONS,
+        )
+        self.path = os.path.join(tmp.name, "meta_layout.pt")
+        prefixed = lambda m: {f"module.{k}": v for k, v in m.state_dict().items()}  # `module.backbone.*`
+        # The released file's entries; the predictor is a stand-in (never read by a frozen probe).
+        torch.save({"encoder": prefixed(online), "ema_encoder": prefixed(self.ema),
+                    "predictor": {"module.backbone.mask_tokens.7": torch.zeros(1, 1, 96)},
+                    "opt": {"state": {}, "param_groups": []}, "scaler": {}, "epoch": 40, "loss": 0.59,
+                    "batch_size": 72, "world_size": 512, "lr": 5.25e-4}, self.path)
+        self.clip = torch.randn(2, 3, 4, 32, 32)
+
+    def encoder_config(self, **changes):
+        return {"model_name": "vit_tiny", **OPTIONS, **changes}
+
+    def test_the_ema_encoder_loads_strictly_when_named(self):
+        model = vjepa_2_1_encoder.init_module(
+            resolution=32, frames_per_clip=4, checkpoint=self.path,
+            model_kwargs={"encoder": self.encoder_config(checkpoint_key="ema_encoder")}, wrapper_kwargs={},
+        ).eval()
+        with torch.no_grad():
+            self.assertTrue(torch.allclose(model([[self.clip]])[0], self.ema.backbone.eval()(self.clip), atol=1e-6))
+
+    def test_the_default_key_does_not_fall_back_to_another_entry(self):
+        with self.assertRaisesRegex(KeyError, r"no `target_encoder`.*'ema_encoder'"):
+            vjepa_2_1_encoder.init_module(
+                resolution=32, frames_per_clip=4, checkpoint=self.path,
+                model_kwargs={"encoder": self.encoder_config()}, wrapper_kwargs={},
+            )
+
+    def test_the_token_cache_reads_the_entry_its_config_names(self):
+        from evals.radar_frozen import build_token_cache
+
+        config = {"encoder": {"checkpoint": self.path, "module_name": vjepa_2_1_encoder.__name__,
+                              "pretrain_kwargs": {"encoder": self.encoder_config(checkpoint_key="ema_encoder")},
+                              "wrapper_kwargs": {}},
+                  "data": {"frames_per_clip": 4, "resolution": 32}}
+        encoder = build_token_cache.build_encoder(config, torch.device("cpu"))
+        with torch.no_grad():
+            tokens = build_token_cache.encode_batch(encoder, self.clip, torch.arange(4).expand(2, -1),
+                                                    torch.device("cpu"), use_bfloat16=False)
+            self.assertTrue(torch.allclose(tokens, self.ema.backbone.eval()(self.clip), atol=1e-6))
+
+
+@unittest.skipUnless(os.environ.get("VJEPA21_META_CHECKPOINT"),
+                     "set VJEPA21_META_CHECKPOINT to Meta's vjepa2_1_vitb_dist_vitG_384.pt (1.7 GB) to run")
+class TestMetaReleasedViTB(QuietLogs):
+    """The released file itself (downloaded separately, not in the repository): its `ema_encoder` loads strictly
+    into the probes' ViT-B with the encoder options of configs/eval/vitb16/lvef-a4c-224px-16f.yaml, at the probes'
+    224 px and at its native 384 px."""
+
+    def test_loads_strictly_into_the_probe_encoder(self):
+        with open(os.path.join(ROOT, "configs/eval/vitb16/lvef-a4c-224px-16f.yaml")) as f:
+            encoder = dict(yaml.safe_load(f)["model_kwargs"]["pretrain_kwargs"]["encoder"], checkpoint_key="ema_encoder")
+        for resolution, tokens in ((224, 8 * 14 * 14), (384, 8 * 24 * 24)):
+            model = vjepa_2_1_encoder.init_module(
+                resolution=resolution, frames_per_clip=16, checkpoint=os.environ["VJEPA21_META_CHECKPOINT"],
+                model_kwargs={"encoder": encoder}, wrapper_kwargs={"max_frames": 128},
+            ).eval()
+            self.assertEqual(sum(p.numel() for p in model.parameters()), 86_833_152)
+            with torch.no_grad():
+                out = model([[torch.randn(1, 3, 16, resolution, resolution)]])[0]
+            self.assertEqual(tuple(out.shape), (1, tokens, 768))
+            self.assertTrue(torch.isfinite(out).all())
+
+
 class TestShippedProbeConfig(unittest.TestCase):
 
     def test_the_probe_builds_the_encoder_the_pretraining_configs_train(self):
