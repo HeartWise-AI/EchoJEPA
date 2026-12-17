@@ -4,6 +4,7 @@
 every training read and a fixed one in evaluation, padded slots masked, failed videos padded,
 and study-level targets checked."""
 
+import hashlib
 import os
 import random
 import tempfile
@@ -314,6 +315,119 @@ class TestVideoStudyDataset(unittest.TestCase):
         # A family whose videos are all filtered out (here by `views`) can never fill a slot: refused too.
         with self.assertRaisesRegex(ValueError, r"\['A2C'\] match no video"):
             self.dataset(training=False, filler_families=["A2C"], views=["A4C"], **balanced)
+
+    @staticmethod
+    def select_before_mixed(ds, paths, families, study_id):
+        """select() as it was before `sampling_mode: mixed` existed (filler_families included)."""
+        rng = random
+        if not ds.training:
+            digest = hashlib.sha256(f"{ds.eval_seed}:{ds.eval_bag_index}:{study_id}".encode()).digest()
+            rng = random.Random(int.from_bytes(digest[:8], "big"))
+        if ds.selection in ("random", "seeded_random"):
+            return rng.sample(range(len(paths)), min(ds.num_videos, len(paths)))
+        if ds.selection == "view_balanced":
+            buckets = {}
+            for index, family in enumerate(families):
+                buckets.setdefault(family, []).append(index)
+            for bucket in buckets.values():
+                rng.shuffle(bucket)
+            size = min(ds.num_videos, len(paths))
+            chosen = []
+            for tier in ([f for f in buckets if f not in ds.filler_families],
+                         [f for f in buckets if f in ds.filler_families]):
+                while len(chosen) < size:
+                    active = [family for family in tier if buckets[family]]
+                    if not active:
+                        break
+                    rng.shuffle(active)
+                    for family in active:
+                        chosen.append(buckets[family].pop())
+                        if len(chosen) == size:
+                            break
+            rng.shuffle(chosen)
+            return chosen
+        return list(range(min(ds.num_videos, len(paths))))
+
+    def cases(self, count, seed=7):
+        draw = random.Random(seed)
+        names = ["A4C", "A2C", "PLAX", "PSAX", "OTHER", "SUBCOSTAL"]
+        for case in range(count):
+            families = [draw.choice(names[:draw.randint(1, 6)]) for _ in range(draw.randint(1, 40))]
+            yield case, [f"{i}.mp4" for i in range(len(families))], families, draw.randint(1, 15)
+
+    def test_without_mixed_mode_every_mode_draws_the_same_bags_as_before(self):
+        settings = [dict(sampling_mode="random"), dict(sampling_mode="fixed", shuffle_videos=True),
+                    dict(sampling_mode="view_balanced", view_column="view"),
+                    dict(sampling_mode="view_balanced", view_column="view", filler_families=["A2C"])]
+        for options, training in ((o, t) for o in settings for t in (False, True)):
+            ds = self.dataset(training=training, eval_seed=1729, **options)
+            if "filler_families" in options:
+                ds.filler_families = frozenset({"OTHER"})
+            for case, paths, families, size in self.cases(300):
+                ds.num_videos, ds.eval_bag_index = size, case % 6
+                random.seed(case)
+                got = ds.select(paths, families, f"s{case}")
+                after = random.random()  # the training stream is left where it was too
+                random.seed(case)
+                want = self.select_before_mixed(ds, paths, families, f"s{case}")
+                self.assertEqual(got, want, (options, training, case))
+                self.assertEqual(after, random.random())
+
+    def test_mixed_evaluation_bag_k_is_bag_k_div_2_of_random_then_balanced(self):
+        options = dict(view_column="view", eval_seed=1729)
+        for filler in (None, ["A2C"]):
+            mixed = self.dataset(training=False, sampling_mode="mixed", filler_families=filler, **options)
+            plain = self.dataset(training=False, sampling_mode="random", **options)
+            balanced = self.dataset(training=False, sampling_mode="view_balanced", filler_families=filler, **options)
+            self.assertEqual(mixed.selection, "mixed")
+            if filler:
+                mixed.filler_families = balanced.filler_families = frozenset({"OTHER"})
+            for case, paths, families, size in self.cases(300):
+                mixed.num_videos = plain.num_videos = balanced.num_videos = size
+                bags = []
+                for k in range(6):
+                    mixed.eval_bag_index = k
+                    bags.append(mixed.select(paths, families, f"s{case}"))
+                want = []
+                for k in range(6):
+                    source = (plain, balanced)[k % 2]
+                    source.eval_bag_index = k // 2
+                    want.append(source.select(paths, families, f"s{case}"))
+                self.assertEqual(bags, want, (filler, case))
+                # 6 mixed bags = random bags 0-2 + balanced bags 0-2 (the same clips, in the same order).
+                self.assertEqual(sorted(map(tuple, bags)), sorted(map(tuple, want[0::2] + want[1::2])))
+
+    def test_mixed_training_bags_are_random_or_balanced_by_a_seeded_coin(self):
+        mixed = self.dataset(training=True, sampling_mode="mixed", view_column="view", filler_families=["A2C"])
+        plain = self.dataset(training=True, sampling_mode="random", view_column="view")
+        balanced = self.dataset(training=True, sampling_mode="view_balanced", view_column="view", filler_families=["A2C"])
+        mixed.filler_families = balanced.filler_families = frozenset({"OTHER"})
+        schemes = []
+        for case, paths, families, size in self.cases(2000, seed=11):
+            mixed.num_videos = plain.num_videos = balanced.num_videos = size
+            random.seed(case)
+            got = mixed.select(paths, families, f"s{case}")
+            after = random.random()
+            random.seed(case)
+            source = balanced if random.random() < 0.5 else plain  # the coin, then that scheme's own draws
+            self.assertEqual(got, source.select(paths, families, f"s{case}"), case)
+            self.assertEqual(after, random.random())
+            schemes.append(source is balanced)
+            random.seed(case)  # seeded: the same bag again
+            self.assertEqual(got, mixed.select(paths, families, f"s{case}"))
+        self.assertTrue(0.45 < np.mean(schemes) < 0.55, np.mean(schemes))
+
+    def test_mixed_mode_is_checked(self):
+        with self.assertRaisesRegex(ValueError, "mixed sampling requires view_column"):
+            self.dataset(training=False, sampling_mode="mixed")
+        with self.assertRaisesRegex(ValueError, "contradicts"):
+            self.dataset(training=False, sampling_mode="mixed", view_column="view", shuffle_videos=False)
+        with self.assertRaisesRegex(ValueError, "match no video"):
+            self.dataset(training=False, sampling_mode="mixed", view_column="view", filler_families=["OTHER"])
+        for training in (False, True):
+            ds = self.dataset(training=training, sampling_mode="mixed", view_column="view", filler_families=["A2C"])
+            self.assertEqual((ds.selection, ds.filler_families), ("mixed", {"A2C"}))
+            self.assertEqual(ds[0][2].tolist(), [True, True, True])
 
     def test_probability_and_type_metadata_follow_sampling_and_padding(self):
         table = self.table.copy()

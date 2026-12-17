@@ -223,8 +223,15 @@ class TestStudyProbeSmoke(QuietLogs):
             probe.main(dict(cfg))
 
     def test_a_resumed_probe_continues_as_an_uninterrupted_one(self):
+        self.check_resume("", {})
+        # Mixed bags: the per-bag coin comes from the same random stream, so a resume repeats it too.
+        mixed = self.check_resume("mixed-", {"sampling_mode": "mixed", "filler_families": ["A2C"]})
+        self.assertEqual(mixed["fingerprint"]["settings"]["data"]["sampling_mode"], "mixed")
+
+    def check_resume(self, prefix, data):
         def train(name, interrupt):
-            cfg = self.config(os.path.join(self.tmp, name))
+            cfg = self.config(os.path.join(self.tmp, prefix + name))
+            cfg["experiment"]["data"].update(data)
             with self.on_cpu():
                 if interrupt:  # killed after epoch 1, then the same command again
                     with mock.patch.object(probe, "train_one_epoch",
@@ -244,6 +251,7 @@ class TestStudyProbeSmoke(QuietLogs):
         for a, b in zip(latest["probes"], resumed["probes"]):
             for name in a:
                 self.assertTrue(torch.equal(a[name], b[name]), name)
+        return latest
 
     def test_other_pooling_modes_and_a_metric_selection(self):
         for mode, selection in (("mean", "lvef/mae"), ("attention", "as_present/auroc"), ("max", "weighted_loss")):
@@ -460,7 +468,9 @@ class TestStudyProbeSmoke(QuietLogs):
                 ("fixed", {"sampling_mode": "fixed", "num_bags": 1}, 1, ["num_bags", "sampling_mode"],
                  ("fixed", 13, frozenset())),
                 ("filler", {"filler_families": ["A2C"]}, 2, ["filler_families"],
-                 ("view_balanced", 13, frozenset({"A2C"})))):
+                 ("view_balanced", 13, frozenset({"A2C"}))),
+                ("mixed", {"sampling_mode": "mixed", "filler_families": ["A2C"]}, 2,
+                 ["filler_families", "sampling_mode"], ("mixed", 13, frozenset({"A2C"})))):
             out = os.path.join(self.tmp, f"rescore-{name}")
             built.clear()
             with self.on_cpu(), mock.patch.object(probe, "VideoStudyDataset", side_effect=spy):
@@ -639,6 +649,48 @@ class TestStudyProbeSmoke(QuietLogs):
             self.assertIsNone(result["rescore"]["bags"]["filler_families"])
             self.assertEqual(result["training_fingerprint"]["settings"]["data"]["filler_families"], ["A2C"])
             self.assertEqual(result["run_info"]["splits"]["val"]["selection"], selection)
+
+    def test_mixed_bags_train_and_score_as_random_plus_balanced_bags(self):
+        """4 mixed evaluation bags are random bags 0-1 and view-balanced (filler) bags 0-1: the mixed-trained probe's
+        own scoring is the average of its two rescores with those bags."""
+        cfg = self.config(os.path.join(self.tmp, "mixed"))
+        # 2 slots: the 3-video validation study gets other videos in random and in view-balanced bags.
+        cfg["experiment"]["data"].update(num_videos=2, sampling_mode="mixed", filler_families=["A2C"], eval_seed=5)
+        cfg["experiment"]["evaluation"]["num_bags"] = 4
+        cfg["experiment"]["optimization"]["num_epochs"] = 1
+        folder = self.folder(cfg)
+        with self.on_cpu():
+            probe.main(dict(cfg))
+            probe.main(dict(cfg, val_only=True))
+        tables = {"mixed": pd.read_csv(os.path.join(folder, "val_predictions.csv"))}
+        with open(os.path.join(folder, "val_metrics.json")) as f:
+            result = json.load(f)
+        self.assertEqual(result["training_fingerprint"]["settings"]["data"]["sampling_mode"], "mixed")
+        self.assertEqual(result["run_info"]["splits"]["train"]["selection"], probe.SELECTION["mixed"])
+        for name, bags, expected in (
+                ("random", {"sampling_mode": "random", "filler_families": None, "num_bags": 2},
+                 ["filler_families", "num_bags", "sampling_mode"]),
+                ("balanced", {"sampling_mode": "view_balanced", "num_bags": 2}, ["num_bags", "sampling_mode"])):
+            out = os.path.join(self.tmp, f"mixed-rescore-{name}")
+            with self.on_cpu():
+                probe.main(dict(cfg, val_only=True, rescore={"out": out, **bags}))
+            with open(os.path.join(out, "val_metrics.json")) as f:
+                rescored = json.load(f)
+            self.assertEqual(rescored["rescore"]["changed"], expected)
+            self.assertEqual(rescored["rescore"]["run_bags"]["sampling_mode"], "mixed")
+            tables[name] = pd.read_csv(os.path.join(out, "val_predictions.csv"))
+        # A mixed rescore of the run with its own settings reproduces its predictions.
+        same = os.path.join(self.tmp, "mixed-rescore-same")
+        with self.on_cpu():
+            probe.main(dict(cfg, val_only=True, rescore={"out": same}))
+        pd.testing.assert_frame_equal(pd.read_csv(os.path.join(same, "val_predictions.csv")), tables["mixed"])
+        mixed, plain, balanced = tables["mixed"], tables["random"], tables["balanced"]
+        for column in ("study_id", "lvef_label", "as_present_label"):
+            pd.testing.assert_series_equal(mixed[column], plain[column])
+        # The two schemes do give other bags here, so the equality below says which bags the mixed scoring used.
+        self.assertGreater(np.abs(plain.lvef_prediction - balanced.lvef_prediction).max(), 1e-4)
+        for column in ("lvef_prediction", "as_present_prediction"):
+            np.testing.assert_allclose(mixed[column], (plain[column] + balanced[column]) / 2, rtol=1e-5)
 
     def test_flat_study_rope_trains_resumes_and_is_fingerprinted_only_when_on(self):
         cfg = self.config(os.path.join(self.tmp, "flat-rope"))

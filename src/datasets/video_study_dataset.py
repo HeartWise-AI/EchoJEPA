@@ -12,6 +12,8 @@ Each item returns a fixed number of video slots (`num_videos`), each holding
 - evaluation: deterministic random bags, seeded by study id, eval_seed and bag index;
 - `sampling_mode: view_balanced`: round-robin draws across the available view families; with
   `filler_families` (e.g. [OTHER]), those families only fill the slots the round-robin leaves;
+- `sampling_mode: mixed`: each bag is a random bag or a view_balanced one (with `filler_families`),
+  half and half; evaluation bag k is scheme k % 2 with bag index k // 2;
 - `sampling_mode: shared_bags`: the bags of `src.datasets.study_bags`, the ones RADAR reads: a matched baseline. The
   routing registry gives the view families, and a bag depends only on the run's seed, the epoch and the study in
   training, and on eval_seed, the bag index and the study in evaluation. The video path is the clip id, and the bag
@@ -47,6 +49,7 @@ SELECTION = {
     "fixed": "the first `num_videos` videos of the study in path order, every time",
     "seeded_random": "a random bag seeded by eval_seed, bag index and study identity",
     "view_balanced": "round-robin sampling across available view families; seeded during evaluation",
+    "mixed": "a random or a view_balanced bag, half and half; evaluation bag k: scheme k % 2, bag index k // 2",
     "shared_bags": "the bags RADAR reads: the routing registry's families, seeded by study and epoch or bag index",
 }
 
@@ -255,15 +258,15 @@ class VideoStudyDataset(torch.utils.data.Dataset):
         self.frames_per_clip = int(frames_per_clip)
         self.training = bool(training)
         mode = sampling_mode or ("random" if shuffle_videos else "fixed")
-        if mode not in ("random", "view_balanced", "fixed", "shared_bags"):
-            raise ValueError("sampling_mode must be random, view_balanced, shared_bags or fixed.")
+        if mode not in ("random", "view_balanced", "mixed", "fixed", "shared_bags"):
+            raise ValueError("sampling_mode must be random, view_balanced, mixed, shared_bags or fixed.")
         if mode != "fixed" and not shuffle_videos:
             raise ValueError(f"shuffle_videos: false contradicts sampling_mode: {mode}; use sampling_mode: fixed.")
         self.selection = "seeded_random" if mode == "random" and not self.training else mode
         self.eval_seed, self.eval_bag_index = int(eval_seed), int(eval_bag_index)
         self.seed, self.epoch = int(seed), 0
         self.routing_sha256 = routing.sha256 if routing else None
-        if mode in ("view_balanced", "shared_bags") and (not view_column or view_column not in table):
+        if mode in ("view_balanced", "mixed", "shared_bags") and (not view_column or view_column not in table):
             raise ValueError(f"{mode} sampling requires view_column in the manifest.")
         if mode == "shared_bags":
             check_shared_bags(table, path_column, view_column, group_column, routing, view_family_map, views,
@@ -272,8 +275,8 @@ class VideoStudyDataset(torch.utils.data.Dataset):
         # Families (after `view_family_map`) left out of the round-robin: they only fill the slots the
         # other families leave empty. None keeps every family in the round-robin.
         if filler_families is not None:
-            if mode != "view_balanced":
-                raise ValueError("filler_families is only used by sampling_mode: view_balanced.")
+            if mode not in ("view_balanced", "mixed"):
+                raise ValueError("filler_families is only used by sampling_mode: view_balanced or mixed.")
             if (not isinstance(filler_families, list) or not filler_families
                     or not all(isinstance(f, str) and f for f in filler_families)):
                 raise ValueError("filler_families must be a nonempty list of view family names.")
@@ -377,15 +380,24 @@ class VideoStudyDataset(torch.utils.data.Dataset):
                    else evaluation_rng(self.eval_seed, self.eval_bag_index, study_id))
             chosen = choose_bag(list(zip(paths, families)), self.num_videos, "view_balanced", rng, {})
             return [paths.index(path) for path in chosen]
+        selection, bag = self.selection, self.eval_bag_index
+        if selection == "mixed":
+            # Training: a coin from the same random stream the draws use (seeded and restored on resume as they
+            # are). Evaluation: bag k is scheme k % 2 with bag index k // 2, so 2n mixed bags are exactly random
+            # bags 0..n-1 and view_balanced bags 0..n-1 of the same eval_seed.
+            if self.training:
+                selection = "view_balanced" if random.random() < 0.5 else "random"
+            else:
+                selection, bag = ("seeded_random", "view_balanced")[bag % 2], bag // 2
         rng = random
         if not self.training:
             identity = str(study_id) if study_id is not None else "\0".join(paths)
-            digest = hashlib.sha256(f"{self.eval_seed}:{self.eval_bag_index}:{identity}".encode()).digest()
+            digest = hashlib.sha256(f"{self.eval_seed}:{bag}:{identity}".encode()).digest()
             rng = random.Random(int.from_bytes(digest[:8], "big"))
-        if self.selection in ("random", "seeded_random"):
+        if selection in ("random", "seeded_random"):
             chosen = rng.sample(range(len(paths)), min(self.num_videos, len(paths)))
             return chosen
-        if self.selection == "view_balanced":
+        if selection == "view_balanced":
             if families is None or len(families) != len(paths):
                 raise ValueError("view_balanced sampling needs the family of every candidate video.")
             buckets = {}
