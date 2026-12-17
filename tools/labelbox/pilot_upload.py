@@ -684,6 +684,12 @@ class LabelboxUploadApi:
             return True
 
     @staticmethod
+    def prelabel_imports(workspace: Workspace, form: str, name: str) -> int:
+        """How many prelabel imports named `name` the form's project holds."""
+        with _step("listing the prelabel imports"):
+            return sum(item.name == name for item in workspace.projects[form].get_mal_prediction_imports())
+
+    @staticmethod
     def export_rows(project, *, project_details: bool = False) -> list[Mapping[str, Any]]:
         """Every exported row as a dict, with each label's details and performance details (its time to create,
         which the pilot's review time M7 reads; the SDK leaves both off by default), and with `project_details` each
@@ -751,9 +757,16 @@ def ensure_upload(api, plan: Plan, *, replace_form: bool = False, rows_only: boo
     """Check the projects and datasets, create and connect the forms (replacing an emptied project's form with
     `replace_form`), upload missing rows (and again those Labelbox never processed), batch them by study (rows must
     be batched before their prelabels are imported), then import the column review prelabels. With `rows_only`, stop
-    after the rows: no batch and no prelabel, so no reviewer sees a clip before its media is checked."""
+    after the rows: no batch and no prelabel, so no reviewer sees a clip before its media is checked. A view folder
+    prepared without prefill is refused, before any change, while a prelabel import of its name exists: that import (of
+    the same batch prepared with prefill) would prefill its clips."""
     forms = plan.forms()
     workspace = api.ensure_workspace(forms, create=True, replace_form=replace_form)
+    if VIEW_REVIEW in forms and plan.prelabel_form() is None and api.prelabel_imports(workspace, VIEW_REVIEW,
+                                                                                       plan.predictions_name):
+        raise UploadError("This folder has no prefill, but the project holds a prelabel import of its name, which "
+                          "would prefill its clips: nothing was uploaded. Delete that upload with its own folder "
+                          "(--delete --apply) or prepare this batch under another --batch-number.")
     existing = api.existing_global_keys(workspace, plan.rows)
     replaced = api.remove_unprocessed(existing)
     missing = [row for row in plan.rows if row.global_key not in existing - replaced]

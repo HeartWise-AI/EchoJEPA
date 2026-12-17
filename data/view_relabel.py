@@ -21,18 +21,23 @@ views, so that a batch reviewed in part covers every view.
 
 A batch drawn by strata in place of predicted views: `draw --strata STRATA` (a parquet or CSV with video_path and
 stratum; only its clips can be drawn) with `--quotas` naming strata. The draw writes each drawn clip's stratum to
-`shortlist_strata.csv` and each stratum's eligible clips to the record (the denominators of the sampling weights), and
-`prepare` keeps each stratum's quota. `prepare --no-prefill` leaves every clip without a prefill (the reviewer sees no
-predicted view); `picked_clips.csv` still holds the predicted view.
+`shortlist_strata.csv` and each stratum's eligible clips and patients to the record (the denominators of the sampling
+weights), and `prepare` keeps each stratum's quota. A patient is drawn once over all strata, in the first stratum drawn
+from (fewest eligible clips first), so a patient with clips in several strata counts in each one's patients: the
+record gives how many patients that is, and the denominators are exact only when it is 0. `prepare --no-prefill`
+leaves every clip without a prefill (the reviewer sees no predicted view); `picked_clips.csv` still holds the predicted
+view.
 
 `draw` takes train-split clips (or, with `--splits val`, validation-split clips for a held-out set) of imaging modes
 (B-mode and color Doppler), never a still, a listed patient or a listed clip, and at most one clip per patient. It
 draws more than the set needs, because the screen removes some. `prepare` keeps only what the calibrated screen keeps,
 leaves out GE 3D and multi-panel image codes as the pilot does, checks the files still hold what the screen read, and
 writes the upload folder. Every file holding paths stays in DIR, outside the repository; the console shows counts only.
+A lock file in DIR refuses a second draw or prepare there while one runs.
 """
 
 import argparse
+import contextlib
 import datetime
 import hashlib
 import hmac
@@ -54,8 +59,10 @@ OTHER_CLASSES_TOTAL = 400
 KEY_PREFIX, STUDY_KEY_PREFIX = "radar-view-", "radar-view-study-"
 REMOVED_COLUMNS = (*rp.CLIP_COLUMNS, "reasons")
 RECORD, PREPARE_RECORD, PICKED = "shortlist.json", "prepare.json", "picked_clips.csv"
-STRATA = "shortlist_strata.csv"  # global_key, stratum of a draw by strata.
+STRATA, PICKED_STRATA = "shortlist_strata.csv", "picked_strata.csv"  # global_key, stratum of a draw by strata.
 MEDIA_LOG = "media.log"
+LOCK = ".view_relabel.lock"
+FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")  # a spreadsheet would read a cell starting so as a formula.
 
 
 def quotas(classes, upsampled=UPSAMPLED, others=OTHER_CLASSES_TOTAL):
@@ -120,11 +127,18 @@ def eligible_clips(every, excluded_patients, excluded_tails, splits=("train",)):
 
 
 def read_strata(path, inputs):
-    """{video_path: stratum} of a --strata file (parquet or CSV with video_path and stratum)."""
+    """{video_path: stratum} of a --strata file (parquet or CSV with video_path and stratum), each stratum as text: the
+    --quotas keys are."""
     table = (inputs.parquet(path, columns=["video_path", "stratum"]) if path.endswith(".parquet")
              else inputs.csv(path, dtype=str, usecols=["video_path", "stratum"]))
-    if table.video_path.duplicated().any() or table.stratum.isna().any() or (table.stratum == "").any():
+    if table.video_path.duplicated().any() or table.stratum.isna().any():
         raise SystemExit("--strata must give each listed clip one stratum, once.")
+    table = table.assign(stratum=table.stratum.astype(str))
+    if (table.stratum == "").any():
+        raise SystemExit("--strata must give each listed clip one stratum, once.")
+    if table.stratum.str.startswith(FORMULA_PREFIXES).any():
+        raise SystemExit(f"--strata names a stratum starting with one of {list(FORMULA_PREFIXES)}, which a "
+                         "spreadsheet would run as a formula: rename it.")
     return table
 
 
@@ -164,11 +178,35 @@ def _with_columns(clips, secret):
                         global_key=[global_key(secret, p) for p in clips.video_path])[list(rp.CLIP_COLUMNS)]
 
 
+@contextlib.contextmanager
+def out_dir_lock(out_dir):
+    """Hold `out_dir`'s lock for one draw or prepare; refuse when another holds it."""
+    path = os.path.join(out_dir, LOCK)
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        raise SystemExit(f"Another draw or prepare is using --out-dir ({LOCK} exists); if none is running, delete "
+                         f"{LOCK} there and run again.") from None
+    except FileNotFoundError:
+        raise SystemExit("--out-dir does not exist: run draw first.") from None
+    try:
+        os.write(fd, f"{os.getpid()}\n".encode())
+        os.close(fd)
+        yield
+    finally:
+        os.remove(path)
+
+
 def draw(args):
     ensure_outside_repo(args.out_dir, "--out-dir")
     clip_screen.private_dir(args.out_dir)
+    with out_dir_lock(args.out_dir):
+        _draw(args)
+
+
+def _draw(args):
     rp.clear_outputs(args.out_dir, ("shortlist_clips.csv", "reference_clips.csv", "removed_clips.csv", STRATA, RECORD,
-                                    PICKED))
+                                    PICKED, PICKED_STRATA))
     inputs = clip_screen.Inputs(__file__)
     columns = [c for c in rp.CLIP_COLUMNS if c not in rp.DERIVED_COLUMNS] + ["split", "acq_confidence",
                                                                              "acq_vendor_validated"]
@@ -213,6 +251,9 @@ def draw(args):
         record["by"] = "stratum"
         record["eligible"] = {k: {"clips": int(n), "patients": int(pool[pool[by] == k].patient_id.nunique())}
                               for k, n in pool[by].value_counts().items()}
+        # A patient with clips in several strata counts in each, but is drawn once: the denominators are exact at 0.
+        strata_of = pool.groupby("patient_id")[by].nunique()
+        record["eligible_patients"] = {"all": int(len(strata_of)), "in_several_strata": int((strata_of > 1).sum())}
     _write_private(os.path.join(args.out_dir, RECORD), json.dumps(record, indent=2) + "\n")
     print(f"[draw] {len(drawn)} clips to screen for a set of {sum(target.values())}, in {len(target)} classes; "
           f"{len(reference)} reference clips.")
@@ -231,11 +272,16 @@ def pick_clips(clips, target, by="view"):
 
 
 def prepare(args):
+    ensure_outside_repo(str(args.out), "--out")
+    with out_dir_lock(args.out_dir):
+        _prepare(args)
+
+
+def _prepare(args):
     from tools.labelbox.pilot_upload import BATCH_FILE, CLIPS, ITEMS, UploadError, read_plan, sha256
     from tools.labelbox.view_review import FORM_NAME
     from tools.labelbox.workflow_test import ENCODE, CopyError, _private_dir, _write_private as write_private, encode
 
-    ensure_outside_repo(str(args.out), "--out")
     if os.path.exists(args.out) and os.listdir(args.out):
         raise SystemExit("--out must be a new or empty folder.")
     inputs = clip_screen.Inputs(__file__)
@@ -295,11 +341,11 @@ def prepare(args):
     except UploadError as exc:
         raise SystemExit(f"The prepared folder fails the uploader's checks: {exc}")
     picked_path = os.path.join(args.out_dir, PICKED)
+    rp.clear_outputs(args.out_dir, (PICKED, PICKED_STRATA))  # no strata file of an earlier prepare stays behind.
     # picked_clips.csv keeps the columns the label export reads; a stratified batch's strata go to their own file.
     write_private(picked_path, picked[[*rp.CLIP_COLUMNS, "video_sha256"]].to_csv(index=False))
     if by == "stratum":
-        write_private(os.path.join(args.out_dir, "picked_strata.csv"),
-                      picked[["global_key", "stratum"]].to_csv(index=False))
+        write_private(os.path.join(args.out_dir, PICKED_STRATA), picked[["global_key", "stratum"]].to_csv(index=False))
     inputs.check(picked_path)
     write_private(os.path.join(out, PREPARE_RECORD), json.dumps({
         "created_utc": _now(), "code_commit": git_commit(), "form": FORM_NAME, "encode": ENCODE, "clips": len(rows),

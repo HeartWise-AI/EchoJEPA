@@ -288,8 +288,22 @@ class TestPrepare(unittest.TestCase):
         pd.DataFrame({"global_key": ["radar-view-" + "0" * 24], "stratum": ["S1"]}).to_csv(self.dir / vl.STRATA,
                                                                                              index=False)
         (self.dir / vl.RECORD).write_text(json.dumps({"quotas": {"S1": 1}, "by": "stratum"}))
-        with self.assertRaises(SystemExit):
+        with self.assertRaisesRegex(SystemExit, f"{vl.STRATA} lacks a stratum for some drawn clips"):
             self.run_prepare()
+
+    def test_no_strata_file_of_an_earlier_prepare_stays_behind(self):
+        (self.dir / vl.PICKED_STRATA).write_text("global_key,stratum\nold,S1\n")
+        self.run_prepare()
+        self.assertFalse((self.dir / vl.PICKED_STRATA).exists())
+
+    def test_a_folder_in_use_is_refused_and_a_finished_prepare_leaves_no_lock(self):
+        (self.dir / vl.LOCK).write_text("1\n")
+        with self.assertRaisesRegex(SystemExit, "Another draw or prepare is using --out-dir"):
+            self.run_prepare()
+        self.assertFalse((self.root / "upload").exists())
+        (self.dir / vl.LOCK).unlink()
+        self.run_prepare()
+        self.assertFalse((self.dir / vl.LOCK).exists())
 
 
 class TestStrataDraw(unittest.TestCase):
@@ -327,6 +341,47 @@ class TestStrataDraw(unittest.TestCase):
         record = json.loads((out / vl.RECORD).read_text())
         self.assertEqual(record["by"], "stratum")
         self.assertEqual(record["eligible"], {"S1": {"clips": 8, "patients": 8}, "S2": {"clips": 6, "patients": 6}})
+        self.assertEqual(record["eligible_patients"], {"all": 14, "in_several_strata": 0})
+        self.assertFalse((out / vl.LOCK).exists())
+
+    def test_a_patient_in_several_strata_is_drawn_once_and_counted(self):
+        self.clips.loc[self.clips.index[8:14], "patient_id"] = [f"p{i}" for i in range(6)]  # S2's patients are S1's
+        self.clips.to_parquet(self.root / "videos.parquet")
+        out = self.run_draw()
+        drawn = pd.read_csv(out / "shortlist_clips.csv", dtype=str)
+        self.assertTrue(drawn.patient_id.is_unique)
+        record = json.loads((out / vl.RECORD).read_text())
+        self.assertEqual(record["eligible"]["S2"], {"clips": 6, "patients": 6})
+        self.assertEqual(record["eligible_patients"], {"all": 8, "in_several_strata": 6})
+
+    def test_numeric_strata_match_the_quotas_keys(self):
+        strata = pd.read_parquet(self.strata)
+        strata["stratum"] = strata.stratum.map({"S1": 1, "S2": 2})
+        strata.to_parquet(self.strata)
+        (self.root / "quotas.json").write_text(json.dumps({"1": 2, "2": 3}))
+        out = self.run_draw()
+        self.assertEqual(pd.read_csv(out / vl.STRATA, dtype=str).stratum.value_counts().to_dict(), {"2": 3, "1": 2})
+
+    def test_a_stratum_a_spreadsheet_would_run_as_a_formula_is_refused(self):
+        for bad in ("=1+1", "+S1", "-S1", "@S1"):
+            pd.DataFrame({"video_path": self.clips.video_path[:2], "stratum": [bad, "S2"]}).to_parquet(self.strata)
+            with self.subTest(stratum=bad), self.assertRaisesRegex(SystemExit, "formula"):
+                self.run_draw()
+
+    def test_a_draw_clears_the_strata_of_an_earlier_prepare(self):
+        out = self.root / "draw"
+        out.mkdir(mode=0o700)
+        (out / vl.PICKED_STRATA).write_text("global_key,stratum\nold,S1\n")
+        self.run_draw()
+        self.assertFalse((out / vl.PICKED_STRATA).exists())
+
+    def test_a_second_draw_into_a_folder_in_use_is_refused(self):
+        out = self.root / "draw"
+        out.mkdir(mode=0o700)
+        (out / vl.LOCK).write_text("1\n")
+        with self.assertRaisesRegex(SystemExit, "Another draw or prepare is using --out-dir"):
+            self.run_draw()
+        self.assertEqual(sorted(p.name for p in out.iterdir()), [vl.LOCK])  # nothing written, the lock left as found
 
     def test_a_validation_split_draw_records_its_split(self):
         self.clips.loc[self.clips.index[:8], "split"] = "val"
@@ -338,8 +393,12 @@ class TestStrataDraw(unittest.TestCase):
         self.assertEqual(json.loads((out / vl.RECORD).read_text())["splits"], ["val"])
 
     def test_the_test_split_is_refused_on_the_command_line(self):
-        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+        stderr = io.StringIO()
+        with self.assertRaises(SystemExit) as stop, contextlib.redirect_stderr(stderr):
             self.run_draw("--splits", "test")
+        self.assertEqual(stop.exception.code, 2)  # argparse's refusal, not a later stop of the draw
+        self.assertIn("argument --splits: invalid choice: 'test'", stderr.getvalue())
+        self.assertFalse((self.root / "draw").exists())
 
     def test_a_draw_takes_one_split(self):
         stderr = io.StringIO()
@@ -350,7 +409,8 @@ class TestStrataDraw(unittest.TestCase):
 
     def test_strata_need_quotas_by_stratum(self):
         (self.root / "quotas.json").write_text(json.dumps({"A4C": 2}))
-        with self.assertRaisesRegex(SystemExit, "A4C"):
+        unknown = re.escape("--quotas names views the manifest has no clips of: ['A4C']")
+        with self.assertRaisesRegex(SystemExit, unknown):
             self.run_draw()
 
     def test_a_clip_listed_twice_stops(self):
