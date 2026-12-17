@@ -83,6 +83,13 @@ class TestEligible(unittest.TestCase):
     def test_only_the_train_split(self):
         self.assertEqual(self.kept([{"split": "test"}, {"split": "val"}, {}]), ["p2"])
 
+    def test_a_held_out_draw_may_take_the_validation_split_but_never_test(self):
+        rows = manifest([{"split": "test"}, {"split": "val"}, {}])
+        self.assertEqual(list(vl.eligible_clips(rows, set(), set(), splits=("val",)).patient_id), ["p1"])
+        for bad in (("test",), ("val", "test"), ()):
+            with self.assertRaisesRegex(SystemExit, "split"):
+                vl.eligible_clips(rows, set(), set(), splits=bad)
+
     def test_no_still_no_unknown_mode_and_no_clip_without_a_view(self):
         self.assertEqual(self.kept([{"n_frames": 3}, {"acq_category": "unknown"}, {"view": None}, {}]), ["p3"])
 
@@ -176,12 +183,12 @@ class TestPrepare(unittest.TestCase):
     def write_info(self, calibration):
         Path(str(self.flags) + ".info.json").write_text(json.dumps({"calibration": calibration}))
 
-    def run_prepare(self, changed=(), batch_number=None, shuffle=False):
+    def run_prepare(self, changed=(), batch_number=None, shuffle=False, no_prefill=False):
         def encode(_ffmpeg, _source, target):
             Path(target).write_bytes(b"video " + target.encode())
 
         args = mock.Mock(out_dir=str(self.dir), flags=str(self.flags), out=self.root / "upload", ffmpeg="ffmpeg",
-                         batch_number=batch_number, shuffle=shuffle)
+                         batch_number=batch_number, shuffle=shuffle, no_prefill=no_prefill)
         with mock.patch.object(rp, "screen_chain", return_value={}), \
                 mock.patch.object(vl.clip_screen, "changed_media", return_value=list(changed)), \
                 mock.patch("tools.labelbox.workflow_test.encode", encode), \
@@ -256,6 +263,160 @@ class TestPrepare(unittest.TestCase):
         (self.root / "upload" / "file").write_text("x")
         with self.assertRaisesRegex(SystemExit, "new or empty"):
             self.run_prepare()
+
+    def test_no_prefill_sends_no_view_and_keeps_the_predicted_view_private(self):
+        plan = read_plan(self.run_prepare(no_prefill=True))
+        self.assertEqual(set(plan.views.values()), {""})
+        self.assertIsNone(plan.prelabel_form())
+        self.assertEqual(plan.prelabel_items(), [])
+        picked = pd.read_csv(self.dir / vl.PICKED, dtype=str)
+        self.assertEqual(sorted(picked.view), ["A4C", "PLAX_ZOOM", "PSAX"])
+        self.assertFalse(json.loads((self.root / "upload" / vl.PREPARE_RECORD).read_text())["prefill"])
+
+    def test_a_stratified_draw_keeps_each_strata_quota(self):
+        keys = [vl.global_key(b"secret", f"/a/b/{i}/clip{i}.mp4") for i in range(3)]
+        pd.DataFrame({"global_key": keys, "stratum": ["S1", "S2", "S1"]}).to_csv(self.dir / vl.STRATA, index=False)
+        (self.dir / vl.RECORD).write_text(json.dumps({"quotas": {"S1": 1, "S2": 1}, "by": "stratum"}))
+        plan = read_plan(self.run_prepare())
+        self.assertEqual(list(plan.views), [keys[0], keys[1]])  # the first of S1 in drawn order, then S2
+        strata = pd.read_csv(self.dir / "picked_strata.csv", dtype=str)
+        self.assertEqual(strata.stratum.tolist(), ["S1", "S2"])
+        self.assertEqual(json.loads((self.root / "upload" / vl.PREPARE_RECORD).read_text())["strata"],
+                         {"S1": 1, "S2": 1})
+
+    def test_a_drawn_clip_without_a_stratum_stops(self):
+        pd.DataFrame({"global_key": ["radar-view-" + "0" * 24], "stratum": ["S1"]}).to_csv(self.dir / vl.STRATA,
+                                                                                             index=False)
+        (self.dir / vl.RECORD).write_text(json.dumps({"quotas": {"S1": 1}, "by": "stratum"}))
+        with self.assertRaisesRegex(SystemExit, f"{vl.STRATA} lacks a stratum for some drawn clips"):
+            self.run_prepare()
+
+    def test_no_strata_file_of_an_earlier_prepare_stays_behind(self):
+        (self.dir / vl.PICKED_STRATA).write_text("global_key,stratum\nold,S1\n")
+        self.run_prepare()
+        self.assertFalse((self.dir / vl.PICKED_STRATA).exists())
+
+    def test_a_folder_in_use_is_refused_and_a_finished_prepare_leaves_no_lock(self):
+        (self.dir / vl.LOCK).write_text("1\n")
+        with self.assertRaisesRegex(SystemExit, "Another draw or prepare is using --out-dir"):
+            self.run_prepare()
+        self.assertFalse((self.root / "upload").exists())
+        (self.dir / vl.LOCK).unlink()
+        self.run_prepare()
+        self.assertFalse((self.dir / vl.LOCK).exists())
+
+
+class TestStrataDraw(unittest.TestCase):
+    """`draw --strata` on a synthetic manifest: only listed clips, quotas by stratum, the record's denominators."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        rows = ([{"view": "OTHER"} for _ in range(8)] + [{"view": "A4C"} for _ in range(8)]
+                + [{"view": "PSAX", "split": "test"} for _ in range(4)])
+        self.clips = manifest(rows)
+        self.clips.to_parquet(self.root / "videos.parquet")
+        strata = pd.DataFrame({"video_path": self.clips.video_path,
+                               "stratum": ["S1"] * 8 + ["S2"] * 6 + [None, None] + ["S1"] * 4})
+        self.strata = self.root / "strata.parquet"
+        strata.dropna().to_parquet(self.strata)
+        (self.root / "quotas.json").write_text(json.dumps({"S1": 2, "S2": 3}))
+
+    def run_draw(self, *extra):
+        out = self.root / "draw"
+        with contextlib.redirect_stdout(io.StringIO()):
+            vl.main(["draw", "--videos", str(self.root / "videos.parquet"), "--out-dir", str(out), "--seed", "3",
+                     "--quotas", str(self.root / "quotas.json"), "--strata", str(self.strata), "--oversample", "1",
+                     "--min-draw", "0", *extra])
+        return out
+
+    def test_only_listed_train_clips_by_stratum(self):
+        out = self.run_draw()
+        drawn = pd.read_csv(out / "shortlist_clips.csv", dtype=str)
+        strata = pd.read_csv(out / vl.STRATA, dtype=str)
+        self.assertEqual(strata.global_key.tolist(), drawn.global_key.tolist())
+        self.assertEqual(strata.stratum.value_counts().to_dict(), {"S2": 3, "S1": 2})
+        listed = set(self.clips.video_path[:14])
+        self.assertTrue(set(drawn.video_path) <= listed)  # never an unlisted or a test-split clip
+        record = json.loads((out / vl.RECORD).read_text())
+        self.assertEqual(record["by"], "stratum")
+        self.assertEqual(record["eligible"], {"S1": {"clips": 8, "patients": 8}, "S2": {"clips": 6, "patients": 6}})
+        self.assertEqual(record["eligible_patients"], {"all": 14, "in_several_strata": 0})
+        self.assertFalse((out / vl.LOCK).exists())
+
+    def test_a_patient_in_several_strata_is_drawn_once_and_counted(self):
+        self.clips.loc[self.clips.index[8:14], "patient_id"] = [f"p{i}" for i in range(6)]  # S2's patients are S1's
+        self.clips.to_parquet(self.root / "videos.parquet")
+        out = self.run_draw()
+        drawn = pd.read_csv(out / "shortlist_clips.csv", dtype=str)
+        self.assertTrue(drawn.patient_id.is_unique)
+        record = json.loads((out / vl.RECORD).read_text())
+        self.assertEqual(record["eligible"]["S2"], {"clips": 6, "patients": 6})
+        self.assertEqual(record["eligible_patients"], {"all": 8, "in_several_strata": 6})
+
+    def test_numeric_strata_match_the_quotas_keys(self):
+        strata = pd.read_parquet(self.strata)
+        strata["stratum"] = strata.stratum.map({"S1": 1, "S2": 2})
+        strata.to_parquet(self.strata)
+        (self.root / "quotas.json").write_text(json.dumps({"1": 2, "2": 3}))
+        out = self.run_draw()
+        self.assertEqual(pd.read_csv(out / vl.STRATA, dtype=str).stratum.value_counts().to_dict(), {"2": 3, "1": 2})
+
+    def test_a_stratum_a_spreadsheet_would_run_as_a_formula_is_refused(self):
+        for bad in ("=1+1", "+S1", "-S1", "@S1"):
+            pd.DataFrame({"video_path": self.clips.video_path[:2], "stratum": [bad, "S2"]}).to_parquet(self.strata)
+            with self.subTest(stratum=bad), self.assertRaisesRegex(SystemExit, "formula"):
+                self.run_draw()
+
+    def test_a_draw_clears_the_strata_of_an_earlier_prepare(self):
+        out = self.root / "draw"
+        out.mkdir(mode=0o700)
+        (out / vl.PICKED_STRATA).write_text("global_key,stratum\nold,S1\n")
+        self.run_draw()
+        self.assertFalse((out / vl.PICKED_STRATA).exists())
+
+    def test_a_second_draw_into_a_folder_in_use_is_refused(self):
+        out = self.root / "draw"
+        out.mkdir(mode=0o700)
+        (out / vl.LOCK).write_text("1\n")
+        with self.assertRaisesRegex(SystemExit, "Another draw or prepare is using --out-dir"):
+            self.run_draw()
+        self.assertEqual(sorted(p.name for p in out.iterdir()), [vl.LOCK])  # nothing written, the lock left as found
+
+    def test_a_validation_split_draw_records_its_split(self):
+        self.clips.loc[self.clips.index[:8], "split"] = "val"
+        self.clips.to_parquet(self.root / "videos.parquet")
+        (self.root / "quotas.json").write_text(json.dumps({"S1": 2}))
+        out = self.run_draw("--splits", "val")
+        drawn = pd.read_csv(out / "shortlist_clips.csv", dtype=str)
+        self.assertTrue(set(drawn.video_path) <= set(self.clips.video_path[:8]))
+        self.assertEqual(json.loads((out / vl.RECORD).read_text())["splits"], ["val"])
+
+    def test_the_test_split_is_refused_on_the_command_line(self):
+        stderr = io.StringIO()
+        with self.assertRaises(SystemExit) as stop, contextlib.redirect_stderr(stderr):
+            self.run_draw("--splits", "test")
+        self.assertEqual(stop.exception.code, 2)  # argparse's refusal, not a later stop of the draw
+        self.assertIn("argument --splits: invalid choice: 'test'", stderr.getvalue())
+        self.assertFalse((self.root / "draw").exists())
+
+    def test_a_draw_takes_one_split(self):
+        stderr = io.StringIO()
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(stderr):
+            self.run_draw("--splits", "train", "val")
+        self.assertIn("one split", stderr.getvalue())
+        self.assertFalse((self.root / "draw").exists())
+
+    def test_strata_need_quotas_by_stratum(self):
+        (self.root / "quotas.json").write_text(json.dumps({"A4C": 2}))
+        unknown = re.escape("--quotas names views the manifest has no clips of: ['A4C']")
+        with self.assertRaisesRegex(SystemExit, unknown):
+            self.run_draw()
+
+    def test_a_clip_listed_twice_stops(self):
+        pd.DataFrame({"video_path": [self.clips.video_path[0]] * 2, "stratum": ["S1", "S2"]}).to_parquet(self.strata)
+        with self.assertRaisesRegex(SystemExit, "once"):
+            self.run_draw()
 
 
 if __name__ == "__main__":

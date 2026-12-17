@@ -219,12 +219,13 @@ THRESHOLD_RANGES = {"still_scan_motion_frac": (float, 0.0, 1.0), "still_motion_f
 # Calibration (`CALIBRATION`): Recorded from the final rule's report on the validation sheets (266 clips of independent
 # patients sampled by screen_validation.py), with the real-loop measurement sheet and synthetic overlays as positive cases
 # (pilot_selection.md, Calibration and validation), read from the files as re-masked on 2026-10-28. It names the date,
-# report SHA-256, evaluated screen hash, and thresholds.
+# report SHA-256, evaluated screen hash, and thresholds. Re-recorded 2026-12-11 for the empty-result guard in `line_art`:
+# every set's features, text evidence, flags and report numbers identical to the 2026-10-30 recording.
 # Calibration applies only to that exact configuration; changed code or thresholds make flags provisional again.
 # `radar_pilot.py candidates` rejects provisional flags unless --provisional-screen explicitly permits a trial.
-CALIBRATION = {"date": "2026-10-30",
-               "report": "67bd72b5c12a194fc72698953c131e4c13b5b371d94043177f432bf5ed00cd5b",
-               "screen": "ada874de32300b267c3b730c11e7f6382e231f6652d48c79b0049d6ce9b923d6",
+CALIBRATION = {"date": "2026-12-11",
+               "report": "5802d07261c500dabda1ec86a19b05ec0763dfa9af27ace0349327aa428f5083",
+               "screen": "7e58dc19e3acc831a291f87aab83c57628aa1a3f355c7004d35dfc6ebafccf01",
                "thresholds": {"still_scan_motion_frac": 0.05, "still_motion_frac": 0.01, "inside_glyphs": 2,
                               "extra_cells": 8, "inside_mark_px": 3, "policy": "hybrid", "text_decides": "all"}}
 # Still scores `calibrate` sweeps: (column, a clip is still when the score is 'below' or 'at_least' a value, values).

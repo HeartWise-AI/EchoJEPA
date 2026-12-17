@@ -276,6 +276,7 @@ class FakeApi:
         self.uploaded = []
         self.batches = {}
         self.prelabeled = None
+        self.import_names = []  # the names of the prelabel imports the project holds.
 
     def ensure_workspace(self, forms, *, create, replace_form=False):
         self.calls.append(("workspace", tuple(forms), create))
@@ -305,6 +306,10 @@ class FakeApi:
         new = {name: keys for name, keys in plan.items() if name not in known}
         known.update(new)
         return len(new)
+
+    def prelabel_imports(self, workspace, form, name):
+        self.calls.append(("imports", form, name))
+        return self.import_names.count(name)
 
     def ensure_prelabels(self, workspace, candidates, *, name, refresh=False, form=COLUMN_REVIEW):
         self.calls.append(("prelabels", refresh))
@@ -1115,6 +1120,40 @@ class ViewRelabelTests(unittest.TestCase):
             write_csv(Path(folder) / ITEMS / "view_items.csv", [], ["global_key", "view"])
             with self.assertRaisesRegex(UploadError, "view_review items"):
                 read_plan(Path(folder))
+
+    def test_a_folder_prepared_without_prefill_uploads_and_batches_but_imports_nothing(self):
+        calls = []
+
+        class Api(FakeApi):
+            def ensure_prelabels(self, workspace, candidates, *, name, refresh=False, form=COLUMN_REVIEW):
+                calls.append(form)
+                return True
+
+        with tempfile.TemporaryDirectory() as folder:
+            plan = self.plan(folder, views=(("a", ""), ("b", "")))
+            rows = preview(plan, WORKSPACES["view_relabel"])["rows"]
+            result = ensure_upload(Api(), plan)
+        self.assertIsNone(plan.prelabel_form())
+        self.assertEqual([row["prelabel_records"] for row in rows], [0, 0])
+        self.assertEqual((calls, result.prelabels_imported, result.rows), ([], False, 2))
+
+    def test_a_folder_without_prefill_is_refused_while_an_import_of_its_name_exists(self):
+        with tempfile.TemporaryDirectory() as folder:
+            plan = self.plan(folder, views=(("a", ""), ("b", "")))
+        api = FakeApi()
+        api.import_names = [plan.predictions_name]  # the same batch, uploaded earlier with prefill
+        with self.assertRaisesRegex(UploadError, "holds a prelabel import of its name"):
+            ensure_upload(api, plan)
+        self.assertEqual((api.uploaded, api.batches), ([], {}))  # refused before any change
+        api.import_names = [VIEW_RELABEL.predictions_name + ", batch 2"]  # another batch's import
+        self.assertEqual(ensure_upload(api, plan).rows, 2)
+
+    def test_the_import_count_reads_the_imports_of_that_name_in_that_project(self):
+        imports = [SimpleNamespace(name=name) for name in ("mine", "other", "mine")]
+        project = SimpleNamespace(get_mal_prediction_imports=lambda: list(imports))
+        workspace = Workspace({}, {VIEW_REVIEW: project}, {})
+        self.assertEqual(sdk_api(None).prelabel_imports(workspace, VIEW_REVIEW, "mine"), 2)
+        self.assertEqual(sdk_api(None).prelabel_imports(workspace, VIEW_REVIEW, "none"), 0)
 
     def test_the_upload_imports_the_views_into_the_view_project(self):
         calls = []
