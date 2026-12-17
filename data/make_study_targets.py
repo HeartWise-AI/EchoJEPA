@@ -21,7 +21,15 @@ Example:
 The bicuspid aortic valve and pericardial effusion targets are read, not derived, from the report labels v2 columns
 of `df_report_2006_2026_clean_labels_v2.parquet` (`data/derive_report_labels.py`); an export without them is refused.
 Targets built before the v2 labels (a binary text-derived `pericardial_effusion`) cannot be rebuilt by this version:
-that rule is in the git history.
+that rule is in the git history. By default a bicuspid study the labelling masks (prosthesis, uncertain_only,
+no_av_text) stays empty; `--bicuspid-negative-reasons` sets the masked studies of the reasons it names to 0
+(tricuspid: a valve the report does not call bicuspid is read as tricuspid), adds the non-target column
+`bicuspid_av_default_reason` and records the rule and its counts in `targets_info.json`. The labels v2.1 reasons
+`ross` and `transplant` (`derive_report_labels.py assemble --mask-ross-transplant`) always stay empty. With it,
+`--bicuspid-keep-bav-patient-masked` keeps those studies of a patient with a bicuspid report (`bav_patient`) empty;
+`--bicuspid-mask-conflict-patients`, applied last and usable alone, empties every study of a conflict patient
+(`bav_patient_conflict`), positives included. Either adds the non-target column `bicuspid_av_masked_by` (`bav_patient`
+or `conflict_patient`, empty otherwise); `bicuspid_av_default_reason` names only the studies that end at 0.
 
 Writes `study_targets.csv` (one row per linked study), `videos_with_targets.csv` (with
 `--videos`) and `targets_info.json` (every target's task, rule, units and distribution per
@@ -102,12 +110,58 @@ def diastolic_class(series):
 # Report labels v2 (`data/derive_report_labels.py`), read as they are. `bav_label` is per patient (every study of a
 # patient with a bicuspid, unicuspid or quadricuspid valve is 1) and already empty for a prosthesis and every study
 # after a valve replacement, for a patient with hedged statements only, and for a report without aortic valve or
-# conclusion text. `pe_class3`: 0 no effusion, 1 present but not significant, 2 significant (moderate or severe,
+# conclusion text; labels v2.1 also masks a Ross procedure and a heart transplant (and every later study) like a
+# prosthesis. `pe_class3`: 0 no effusion, 1 present but not significant, 2 significant (moderate or severe,
 # largest measurement over 10 mm, or a haemodynamic effect); empty when the pericardium is not mentioned.
 LABELS_V2 = ("bav_label", "bav_label_reason", "bav_patient_conflict", "pe_class3", "pe_significant", "pe_present")
 BAV_REASONS = {"bav_patient": 1.0, "negative": 0.0,
-               "prosthesis": np.nan, "uncertain_only": np.nan, "no_av_text": np.nan}   # masked by the labelling
+               "prosthesis": np.nan, "uncertain_only": np.nan, "no_av_text": np.nan,   # masked by the labelling
+               "ross": np.nan, "transplant": np.nan}                                     # labels v2.1 only
 EFFUSION = {"none": 0, "present_not_significant": 1, "significant": 2}
+# The masked reasons `--bicuspid-negative-reasons` may turn into 0 (tricuspid): a valve the report does not call
+# bicuspid is read as tricuspid. Positives and stated negatives never change, and neither do the reasons whose native
+# valve is gone (a Ross procedure, a heart transplant): they always stay empty.
+ALWAYS_MASKED_BAV_REASONS = ("ross", "transplant")
+MASKED_BAV_REASONS = tuple(reason for reason, value in BAV_REASONS.items()
+                           if np.isnan(value) and reason not in ALWAYS_MASKED_BAV_REASONS)
+MASKED_BY = ("bav_patient", "conflict_patient")   # values of the non-target column `bicuspid_av_masked_by`.
+
+
+def check_bav_patient(r):
+    """Stop on an export without `bav_patient` (the patient has a bicuspid report), or one that disagrees with
+    `bav_label_reason` or `bav_patient_conflict`. Only `--bicuspid-keep-bav-patient-masked` reads it."""
+    if "bav_patient" not in r.columns:
+        raise ValueError("The report export has no bav_patient: --bicuspid-keep-bav-patient-masked needs it "
+                         "(report labels v2, data/derive_report_labels.py).")
+    bav, reason = labels_flag(r["bav_patient"]), r["bav_label_reason"].astype("string")
+    if (~bav[reason == "bav_patient"]).any() or bav[reason.isin(["negative", "uncertain_only"])].any():
+        raise ValueError("bav_patient disagrees with bav_label_reason.")
+    if (labels_flag(r["bav_patient_conflict"]) & ~bav).any():
+        raise ValueError("bav_patient_conflict is True for a patient whose bav_patient is False.")
+
+
+def bicuspid_rule(r, negative_reasons=(), keep_bav_patient_masked=False, mask_conflict_patients=False):
+    """`bicuspid_av` from `bav_label`, in two steps. An empty report whose reason is one of `negative_reasons` becomes 0
+    (tricuspid), except, with `keep_bav_patient_masked`, one of a patient with a bicuspid report (`bav_patient`); then,
+    with `mask_conflict_patients`, every report of a conflict patient (`bav_patient_conflict`) is empty, positives
+    included. Also gives `before_conflict` (the value before the second step), `default_reason` (the reason of a report
+    that ends at 0 by the first step) and `masked_by` (`conflict_patient`, else `bav_patient` for a report the exception
+    kept empty)."""
+    if set(negative_reasons) - set(MASKED_BAV_REASONS):
+        raise ValueError(f"{sorted(set(negative_reasons) - set(MASKED_BAV_REASONS))} cannot be set to 0; choose from "
+                         f"{', '.join(MASKED_BAV_REASONS)}.")
+    reason = r["bav_label_reason"].astype("string")
+    named = reason.isin(list(negative_reasons)).fillna(False).astype(bool)
+    kept = pd.Series(False, index=r.index)
+    if keep_bav_patient_masked:
+        check_bav_patient(r)
+        kept = named & labels_flag(r["bav_patient"])
+    conflict = labels_flag(r["bav_patient_conflict"]) & bool(mask_conflict_patients)
+    before = labels_number(r["bav_label"]).mask(named & ~kept, 0.0)
+    masked_by = pd.Series(pd.NA, index=r.index, dtype="string").mask(kept, "bav_patient")
+    masked_by = masked_by.mask(conflict, "conflict_patient")
+    return pd.DataFrame({"before_conflict": before, "bicuspid_av": before.mask(conflict),
+                         "default_reason": reason.where(named & ~kept & ~conflict), "masked_by": masked_by})
 
 
 def labels_number(series):
@@ -151,8 +205,10 @@ def check_labels_v2(r):
     labels_flag(r["bav_patient_conflict"])
 
 
-def derive(r):
-    """The target columns from the cleaned report table `r` (one row per report)."""
+def derive(r, bicuspid_negative_reasons=(), keep_bav_patient_masked=False, mask_conflict_patients=False):
+    """The target columns from the cleaned report table `r` (one row per report). `bicuspid_av` is 0 instead of empty
+    for the reports whose `bav_label_reason` is one of `bicuspid_negative_reasons` (masked reasons only), with the
+    exception and the conflict step of `bicuspid_rule`."""
     t = pd.DataFrame(index=r.index)
     ef = r["Visually Estimated EF"]
     ivsd, lvpwd = r["IVS Diastole Thickness (2D)"], r["LVIW Diastolic Thickness (2D)"]
@@ -245,7 +301,8 @@ def derive(r):
     t["ar_grade"] = regurg_class(ar)
 
     # Added after the first target set: last, so the earlier columns keep their place in the outputs.
-    t["bicuspid_av"] = labels_number(r["bav_label"])
+    t["bicuspid_av"] = bicuspid_rule(r, bicuspid_negative_reasons, keep_bav_patient_masked,
+                                     mask_conflict_patients)["bicuspid_av"]
     t["pericardial_effusion_significant"] = labels_number(r["pe_significant"])
     t["pericardial_effusion_present"] = labels_number(r["pe_present"])
     return t
@@ -293,6 +350,40 @@ def describe(targets, split=None):
     return info
 
 
+def default_counts(rows, reasons):
+    """Studies per reason of `reasons` whose bicuspid_av `--bicuspid-negative-reasons` set to 0, and their total."""
+    counts = rows["bicuspid_av_default_reason"].value_counts()
+    return {**{reason: int(counts.get(reason, 0)) for reason in reasons}, "total": int(counts.sum())}
+
+
+def masked_counts(rows, values):
+    """Studies per `bicuspid_av_masked_by` value of `values` that the rule made or kept empty, and their total."""
+    counts = rows["bicuspid_av_masked_by"].value_counts()
+    return {**{value: int(counts.get(value, 0)) for value in values}, "total": int(counts.sum())}
+
+
+def conflict_counts(before):
+    """The conflict studies `--bicuspid-mask-conflict-patients` emptied, by their bicuspid_av before that step."""
+    return {"was_1": int((before == 1).sum()), "was_0": int((before == 0).sum()), "was_empty": int(before.isna().sum()),
+            "total": int(len(before))}
+
+
+def bicuspid_rule_text(reasons, keep, conflict):
+    """The `rule` sentence of `bicuspid_av_rule` in `targets_info.json`."""
+    text = "bav_label as given"
+    if reasons:
+        text += "; an empty bav_label whose bav_label_reason is one of negative_reasons is 0 (tricuspid)"
+        if keep:
+            text += (", except a study of a patient with a bicuspid report (bav_patient), which stays empty "
+                     "(bicuspid_av_masked_by bav_patient)")
+        text += "; the other masked reasons stay empty"
+    if conflict:
+        return text + ("; then every study of a patient with a bicuspid and a tricuspid or denied report "
+                       "(bav_patient_conflict) is empty, positives included (bicuspid_av_masked_by conflict_patient). "
+                       "The other positives and stated negatives are unchanged.")
+    return text + ". Positives and stated negatives are unchanged."
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--reports", required=True, help="The cleaned DeepECHO report export (.parquet or .csv).")
@@ -306,7 +397,29 @@ def parse_args(argv=None):
     p.add_argument("--pacs-patient-col", default="PatientID")
     p.add_argument("--study-col", default="study_id", help="Study column of videos.csv.")
     p.add_argument("--split-col", default="split", help="Split column of videos.csv, for the per-split report.")
-    return p.parse_args(argv)
+    p.add_argument("--bicuspid-negative-reasons", type=negative_reasons, default=(), metavar="REASONS",
+                   help="Comma-separated masked reasons whose bicuspid_av becomes 0 (tricuspid) instead of empty: any of "
+                        f"{','.join(MASKED_BAV_REASONS)}. Default: none, every masked study stays empty.")
+    p.add_argument("--bicuspid-keep-bav-patient-masked", action="store_true",
+                   help="With --bicuspid-negative-reasons: a masked study of a patient with a bicuspid report "
+                        "(bav_patient) stays empty instead of becoming 0. Needs the export's bav_patient column.")
+    p.add_argument("--bicuspid-mask-conflict-patients", action="store_true",
+                   help="bicuspid_av is empty for every study of a conflict patient (bav_patient_conflict), positives "
+                        "included; applied last.")
+    args = p.parse_args(argv)
+    if args.bicuspid_keep_bav_patient_masked and not args.bicuspid_negative_reasons:
+        p.error("--bicuspid-keep-bav-patient-masked only applies with --bicuspid-negative-reasons.")
+    return args
+
+
+def negative_reasons(text):
+    """`--bicuspid-negative-reasons`: masked reasons only, in `MASKED_BAV_REASONS` order."""
+    given = {reason.strip() for reason in text.split(",") if reason.strip()}
+    unknown = sorted(given - set(MASKED_BAV_REASONS))
+    if unknown:
+        raise argparse.ArgumentTypeError(f"{unknown} are not masked bicuspid reasons; choose from "
+                                         f"{', '.join(MASKED_BAV_REASONS)}.")
+    return tuple(reason for reason in MASKED_BAV_REASONS if reason in given)
 
 
 PLACEHOLDER_IDS = frozenset({"INCONNU", "N/A", "NA", "NAN", "NONE", "NULL", "UNKNOWN"})
@@ -432,17 +545,56 @@ def build(args, stage):
     reports = read_reports(args.reports, args)
     pacs = pd.read_csv(args.pacs, dtype=str, usecols=[args.pacs_accession_col, args.pacs_study_col, args.pacs_patient_col])
     linked = link_studies(reports, pacs, args)
-    targets = derive(linked)
+    reasons = args.bicuspid_negative_reasons
+    keep, conflict = args.bicuspid_keep_bav_patient_masked, args.bicuspid_mask_conflict_patients
+    masked_by = [value for value, on in zip(MASKED_BY, (keep, conflict)) if on]
+    targets = derive(linked, reasons, keep, conflict)
     table = pd.concat([linked[["study_id", "accession"]].reset_index(drop=True), targets.reset_index(drop=True)], axis=1)
     # Not a target: 1 for a bicuspid patient who also has a tricuspid or denied report, for a sensitivity analysis
     # that drops those studies.
     table["bav_patient_conflict"] = labels_flag(linked["bav_patient_conflict"]).astype(int).to_numpy()
+    rule = bicuspid_rule(linked, reasons, keep, conflict)
+    if reasons:
+        # Not a target: the reason of a bicuspid_av set to 0 by --bicuspid-negative-reasons, empty for every other
+        # study, so a scoring can tell these negatives from the stated ones.
+        table["bicuspid_av_default_reason"] = rule["default_reason"].to_numpy()
+        print(f"[bicuspid] masked studies set to 0 (tricuspid) for reasons {list(reasons)}: "
+              f"{int(table.bicuspid_av_default_reason.notna().sum())}.")
+    if masked_by:
+        # Not a target: why the rule left a bicuspid_av empty (a value of MASKED_BY), empty for every other study.
+        table["bicuspid_av_masked_by"] = rule["masked_by"].to_numpy()
+        print(f"[bicuspid] studies kept or made empty: {table.bicuspid_av_masked_by.value_counts().to_dict()}.")
+    before = pd.Series(rule["before_conflict"].to_numpy(), index=table["study_id"])
+    reason = pd.Series(linked["bav_label_reason"].astype("string").to_numpy(), index=table["study_id"])
+    always = [r for r in ALWAYS_MASKED_BAV_REASONS if (reason == r).any()]   # labels v2.1 only
+
+    def rule_counts(rows, study_col):
+        counts = {"converted_studies": default_counts(rows, reasons)} if reasons else {}
+        if masked_by:
+            counts["kept_empty_studies"] = masked_counts(rows, masked_by)
+        if conflict:
+            counts["conflict_studies"] = conflict_counts(
+                rows.loc[rows.bicuspid_av_masked_by == "conflict_patient", study_col].map(before))
+        if always:
+            given = rows[study_col].map(reason).value_counts()
+            counts["always_masked_studies"] = {**{r: int(given.get(r, 0)) for r in always},
+                                               "total": int(sum(given.get(r, 0) for r in always))}
+        return counts
     table.to_csv(os.path.join(stage, "study_targets.csv"), index=False)
     print(f"[write]  study_targets.csv: {len(table)} studies, {len(TASKS)} targets.")
     info = {"targets": describe(table), "tasks": TASKS, "classes": CLASSES, "units": UNITS,
             "sources": {"reports": os.path.basename(args.reports), "pacs": os.path.basename(args.pacs)}}
     if "labels_v2_version" in linked.columns:
         info["sources"]["labels_v2_version"] = sorted(linked["labels_v2_version"].dropna().astype(str).unique())
+    if reasons or masked_by:
+        info["bicuspid_av_rule"] = {"negative_reasons": list(reasons),
+                                    "masked_reasons": [r for r in MASKED_BAV_REASONS if r not in reasons]}
+        if masked_by:
+            info["bicuspid_av_rule"].update(keep_bav_patient_masked=keep, mask_conflict_patients=conflict)
+        if always:
+            info["bicuspid_av_rule"]["always_masked_reasons"] = always
+        info["bicuspid_av_rule"]["rule"] = bicuspid_rule_text(reasons, keep, conflict)
+        info["bicuspid_av_rule"].update(rule_counts(table, "study_id"))
 
     if args.videos:
         videos = pd.read_csv(args.videos)
@@ -457,6 +609,11 @@ def build(args, stage):
         per_study = merged.drop_duplicates(args.study_col)
         if args.split_col in per_study.columns:
             info["splits"] = {str(split): describe(rows) for split, rows in per_study.groupby(args.split_col)}
+            if reasons or masked_by:
+                per_split = {str(split): rule_counts(rows, args.study_col)
+                             for split, rows in per_study.groupby(args.split_col)}
+                for key in rule_counts(table, "study_id"):
+                    info["bicuspid_av_rule"][f"{key}_per_split"] = {split: c[key] for split, c in per_split.items()}
         else:
             info["splits"] = {"all": describe(per_study)}
     publish(stage, args.out_dir, info)
