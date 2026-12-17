@@ -123,6 +123,29 @@ class TestMetaReleaseLayout(QuietLogs):
         with torch.no_grad():
             self.assertTrue(torch.allclose(model([[self.clip]])[0], self.ema.backbone.eval()(self.clip), atol=1e-6))
 
+    def load_edited_ema(self, edit):
+        """Save a copy of the file with `edit` applied to its `ema_encoder`, then load that entry like the probe."""
+        saved = torch.load(self.path, weights_only=True)
+        edit(saved["ema_encoder"])
+        path = os.path.join(os.path.dirname(self.path), "edited.pt")
+        torch.save(saved, path)
+        vjepa_2_1_encoder.init_module(
+            resolution=32, frames_per_clip=4, checkpoint=path,
+            model_kwargs={"encoder": self.encoder_config(checkpoint_key="ema_encoder")}, wrapper_kwargs={},
+        )
+
+    def test_an_ema_encoder_missing_a_key_is_refused(self):
+        with self.assertRaisesRegex(RuntimeError, r'Missing key\(s\) in state_dict: "patch_embed\.proj\.weight"'):
+            self.load_edited_ema(lambda state: state.pop("module.backbone.patch_embed.proj.weight"))
+
+    def test_an_ema_encoder_with_an_unexpected_key_is_refused(self):
+        with self.assertRaisesRegex(RuntimeError, r'Unexpected key\(s\) in state_dict: "extra"'):
+            self.load_edited_ema(lambda state: state.update({"module.backbone.extra": torch.zeros(1)}))
+
+    def test_an_ema_encoder_with_a_mis_shaped_weight_is_refused(self):
+        with self.assertRaisesRegex(RuntimeError, r"size mismatch for norms_block\.3\.weight"):
+            self.load_edited_ema(lambda state: state.update({"module.backbone.norms_block.3.weight": torch.zeros(96)}))
+
     def test_the_default_key_does_not_fall_back_to_another_entry(self):
         with self.assertRaisesRegex(KeyError, r"no `target_encoder`.*'ema_encoder'"):
             vjepa_2_1_encoder.init_module(
