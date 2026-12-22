@@ -23,6 +23,13 @@ below), never inside the repository. The paths are placeholders.
 | `configs/train_2_1/vitb16/cooldown-v3-scratch-od4-16f-12fps-viewbal-stills2f.yaml` | its cooldown |
 | `configs/train_2_1/vitb16/pretrain-v3-scratch-od4-16f-12fps-viewbal-stills2f-predtok.yaml` | v3 + predictor tokens |
 | `configs/train_2_1/vitb16/cooldown-v3-scratch-od4-16f-12fps-viewbal-stills2f-predtok.yaml` | its cooldown |
+| `configs/train_2_1/vitb16/pretrain-v3-scratch-od4-16f-12fps-viewbal-stills2f-40k.yaml` | v3, first 40,000 updates |
+| `configs/train_2_1/vitb16/cooldown-v3-scratch-od4-16f-12fps-viewbal-stills2f-40k.yaml` | its cooldown (from `e100`) |
+| `configs/train_2_1/vitb16/pretrain-v3-scratch-od4-16f-12fps-viewbal-stills2f-predtok-40k.yaml` | v3 + predictor tokens, first 40,000 updates |
+| `configs/train_2_1/vitb16/cooldown-v3-scratch-od4-16f-12fps-viewbal-stills2f-predtok-40k.yaml` | its cooldown (from `e100`) |
+
+Append `-80k` in place of `-40k` for the paired 80,000-update experiment and cooldowns from `e200`.
+The `-40k` configs are the first 40,000 updates of each arm (see "40,000 updates" below).
 
 `tests/utils/test_vjepa_2_1_encoder_v3.py` checks that v3 differs from the v2 stills10 configs only in the data keys
 above, `loss.group_weighting` (and the names), that the `-predtok` arm differs from v3 only in `model.predictor_conditioning`, and that each
@@ -123,8 +130,8 @@ with open(f"{R}/stills_v1/snippet_v3.yaml") as f:
     snippet = yaml.safe_load(f)
 os.makedirs(f"{R}/configs", exist_ok=True)
 for stage in ("pretrain", "cooldown"):
-    for arm in ("", "-predtok"):
-        name = f"{stage}-{NAME}{arm}.yaml"
+    for arm, length in [(a, n) for a in ("", "-predtok") for n in ("", "-40k", "-80k")]:
+        name = f"{stage}-{NAME}{arm}{length}.yaml"
         with open(f"{REPO}/configs/train_2_1/vitb16/{name}") as f:
             cfg = yaml.safe_load(f)
         data, monitor = cfg["data"], cfg["diagnostics"]["monitor"]
@@ -172,10 +179,16 @@ videos were looped.
 
 ## 6. Pretraining and cooldown
 
+For the 80k comparison use the loop below as written. Set `length=-40k` for 40k or `length=""` for 160k.
+The three lengths share each arm's pretraining directory and resume its latest checkpoint. Check the directory
+before starting a fresh run. Run only one length per arm at a time. Continue from uncooled pretraining weights.
+
 ```bash
+set -e
+length=-80k
 mkdir -p $R/logs
 for arm in "" -predtok; do
-    A=v3-scratch-od4-16f-12fps-viewbal-stills2f$arm
+    A=v3-scratch-od4-16f-12fps-viewbal-stills2f${arm}${length}
     $PY -m app.main --fname $R/configs/pretrain-$A.yaml --devices cuda:0 cuda:1 cuda:2 cuda:3 \
         > $R/logs/pretrain-$A.log 2>&1
     $PY -m app.main --fname $R/configs/cooldown-$A.yaml --devices cuda:0 cuda:1 cuda:2 cuda:3 \
@@ -186,6 +199,19 @@ done
 **Two GPUs.** As for v2: `tasks_per_node: 2` and `data.batch_size: 128` keep the global batch of 256 (same run folder
 and W&B run name).
 
+### Paired 80k comparison
+
+Both arms train for 200 epochs of 400 updates. Save every 50 epochs, including `e100.pth.tar` (40k)
+and `e200.pth.tar` (80k). Each separate 15-epoch cooldown reads its own arm's fixed `e200.pth.tar`
+and writes `e15.pth.tar` under `cooldown/<arm>-80k`.
+
+Check that both arms agree at update zero. Average the five monitor readings at 36–40k for the interim
+comparison and 76–80k for the primary comparison, spaced 1,000 updates apart. Report plain minus conditioned
+view ridge accuracy alongside balanced accuracy, EF ridge and kNN MAE, view kNN accuracy and effective rank.
+Track gradient spikes and rank drops throughout. Evaluate the two frozen cooled encoders with identical
+validation splits, probe seeds and 12 fps preprocessing. Compare EF MAE, mean study AUROC and mean standardized
+MAE to assess downstream usefulness. Keep the test split held out.
+
 ## v3 vs v3 + predictor tokens
 
 The ablation: the same run with and without view, acquisition and clip-kind tokens in the predictor.
@@ -195,21 +221,33 @@ The ablation: the same run with and without view, acquisition and clip-kind toke
 | v3 | `pretrain-v3-scratch-od4-16f-12fps-viewbal-stills2f.yaml` | `cooldown-v3-scratch-od4-16f-12fps-viewbal-stills2f.yaml` |
 | v3 + predictor tokens | `pretrain-v3-scratch-od4-16f-12fps-viewbal-stills2f-predtok.yaml` | `cooldown-v3-scratch-od4-16f-12fps-viewbal-stills2f-predtok.yaml` |
 
+At 40,000 updates the pairs are `pretrain-...-40k.yaml` / `pretrain-...-predtok-40k.yaml` and their `cooldown-...-40k`
+configs. The plain v3 arm at the same seed and length is the control of the predictor-token arm: v2 differs from both
+in the clip rate, the stills' clip length and the loss weighting of the clip lengths, so a v2 number is not a control
+for the ablation.
+
 The two arms differ only in `model.predictor_conditioning` (unknown_prob 0.3) and their folder and run names:
 same seed, data, masks, loss, schedule and length (`tests/utils/test_vjepa_2_1_encoder_v3.py` enforces it). Resolve
-both from the same snippet (step 4).
+both from the same snippet (step 4). The same seed does not give the same batches: with `in_order: false` and several
+loader workers the batch order depends on worker timing, so two runs of one config differ too. A difference between
+the arms smaller than that run-to-run spread is not an effect of the conditioning.
 
 **Monitor.** The feature monitor scores the encoders only (`FeatureMonitor.evaluate(target_encoder, encoder, step)`:
 the teacher for the clip bank and the probes, the student for LiDAR); the predictor, and so the conditioning ids,
 never enter it. Both arms are scored identically on the same clip set. Compare, at the same update counts:
 
 - `probe/ef_ridge_mae`, `probe/ef_knn_mae` (EF);
-- `probe/view_knn_acc`, `probe/view_knn_bacc` (view kNN);
+- `probe/view_ridge_acc`, `probe/view_ridge_bacc` (view ridge classifier: how much view information the encoder
+  keeps, the stated risk of the conditioned arm) and `probe/view_knn_acc`, `probe/view_knn_bacc` (view kNN);
 - `rankme` (effective rank of the clip bank), with `lidar` and `token_effective_rank` as checks.
 
-The view probe scores the classes of the monitor set's `view` column. To score the 20 parent classes s5 is deployed
-at, build the monitor set with `data/build_pretrain_monitor.py --views <s5 labels> --view-parents`. Use one monitor
-set for both arms (and for v2, if v2 is compared too).
+The columns are those of `monitor.csv` (W&B: `monitor/<column>`). The view probe scores the classes of the monitor
+set's `view` column. To score the 20 parent classes s5 is deployed at, build the monitor set with
+`data/build_pretrain_monitor.py --views <s5 labels> --view-parents`. Use one monitor set for both arms (and for v2,
+if v2 is compared too). The monitor reads its clips at the run's own clip sampling: a v3 run reads them at an exact
+12 fps, a v2 run read them at 8 fps with whole frame steps. The probe definitions and the clip set are the same, the
+input clips are not, so a v3-vs-v2 monitor difference mixes the encoder with the clip rate; between the two v3 arms
+it does not.
 
 **Then the reference study probe** on validation only: the flat-RoPE, view-balanced study probe
 (`docs/study_multitask_probe.md`): start from `configs/eval/vitb16/study_multitask-loop-square.yaml` and set
@@ -246,6 +284,16 @@ in an arm that may be extended: their decay would then follow the planned length
    restart.
 
 `configs/train_2_1/vitb16/extensions/` holds the v2 example (40,000 -> 160,000, same folder, only `epochs` changed).
+
+**40,000 updates.** The `-40k` pretraining configs are their 160,000-update configs with `optimization.epochs: 100`
+(40,000 updates, the length of the first v2 run) and `meta.save_every_freq: 25` (e25, e50, e75, e100: four 1.7 GB
+files and `latest.pth.tar` per arm, instead of twenty). They keep the run folder and the W&B run name of the
+160,000-update config, so launching the 160,000-update config afterwards resumes the 40,000-update run and continues
+it, as the v2 extension did (the 160,000-update config then writes an e<N> every 2,000 updates again). The schedules
+above do not depend on the length, so the 40,000-update state is the one the 160,000-update run has at update 40,000
+(`TestV3FortyK` checks the LR, weight decay and EMA traces). The `-40k` cooldowns cool down `e100.pth.tar`, not
+`latest.pth.tar` (which moves on if the run is extended), into their own folders (`cooldown/<arm>-40k`), and keep
+`e15.pth.tar` and `latest.pth.tar` only (`save_every_freq: 15`).
 
 **Choosing the checkpoint to cool down.** The monitor is a trend signal on training-split patients, never the
 selection: use it to see whether the run still improves and to shortlist e<N> checkpoints, then decide with the
@@ -307,7 +355,7 @@ not checked at a resume or cooldown; the shipped cooldowns keep their pretrainin
 - **Dropout.** In each step each of the three ids of each sample is replaced by `unknown` with probability
   `unknown_prob` (0.3), independently. The draws come from a generator of their own, seeded from (`meta.seed`,
   rank), so the ranks drop different ids and no other random stream changes; it is not saved, so a resumed run
-  draws a new sequence. Rows without a label are `unknown`.
+  restarts the same sequence of draws (paired with other batches). Rows without a label are `unknown`.
 - **Data path.** With the option, `VideoDataset` returns each row's `[view id, acquisition id, kind id]` as its label
   (for video and still rows); the mask collator batches it with its clip, per clip length.
 - **Checkpoints.** A conditioned run saves its vocabularies, `unknown_prob` and the labels table's sha256 under

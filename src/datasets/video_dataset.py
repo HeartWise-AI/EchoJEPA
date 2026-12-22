@@ -361,7 +361,7 @@ class VideoDataset(torch.utils.data.Dataset):
 
     `conditioning_labels` (the labels table of `model.predictor_conditioning`,
     src/datasets/utils/clip_conditioning.py): the sample's label (the manifest's second field otherwise)
-    becomes its int64 [view id, acquisition id], for video and image rows alike, so the mask collator
+    becomes its int64 [view id, acquisition id, kind id], for video and image rows alike, so the mask collator
     batches the ids with their clips. Off (None) by default.
     """
 
@@ -462,7 +462,7 @@ class VideoDataset(torch.utils.data.Dataset):
         logger.info(f"Loaded {len(self.samples)} samples")
 
     def _label_of(self, index):
-        """The manifest label of a row, or its [view id, acquisition id] (int64) with `conditioning_labels`."""
+        """The manifest label of a row, or its [view id, acquisition id, kind id] (int64) with `conditioning_labels`."""
         if self.conditioning_ids is not None:
             return self.conditioning_ids[index].astype(np.int64)
         return self.labels[index]

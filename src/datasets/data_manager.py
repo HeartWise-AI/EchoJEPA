@@ -47,7 +47,7 @@ def init_data(
     fractional_frame_step=False,    # exact-rate frame steps (src/datasets/utils/frame_sampling.py); off by default
     temporal_padding="black",
     loader_timeout=0,
-    conditioning_labels=None,       # per-sample view/acquisition ids (src/datasets/utils/clip_conditioning.py)
+    conditioning_labels=None,       # per-sample view/acquisition/kind ids (src/datasets/utils/clip_conditioning.py)
 ):
     # Only VideoDataset implements a temporal-padding choice (docs/temporal_padding.md); every other
     # dataset keeps its own behaviour, so asking it to loop is an error rather than silently ignored.

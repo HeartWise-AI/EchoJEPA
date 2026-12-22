@@ -53,10 +53,10 @@ def differing(a, b):
 
 class TestV3Configs(unittest.TestCase):
 
-    def test_the_four_configs(self):
+    def test_all_v3_configs(self):
         names = sorted(os.path.basename(p) for p in glob.glob(os.path.join(CONFIG_DIR, "*-v3-*.yaml")))
-        self.assertEqual(names, sorted(f"{s}-{V3}{arm}.yaml" for s in ("pretrain", "cooldown")
-                                       for arm in ("", "-predtok")))
+        self.assertEqual(names, sorted(f"{s}-{V3}{arm}{length}.yaml" for s in ("pretrain", "cooldown")
+                                       for arm in ("", "-predtok") for length in ("", "-40k", "-80k")))
 
     def test_v3_is_the_v2_stills_recipe_except_the_data(self):
         for stage in ("pretrain", "cooldown"):
@@ -167,6 +167,70 @@ class TestV3Configs(unittest.TestCase):
         self.assertEqual(check_stills_config(filled)["frames"], 2)
         with self.assertRaisesRegex(ValueError, "placeholder"):
             train.main(shipped(f"pretrain-{V3}-predtok.yaml"))   # W&B names are still placeholders
+
+
+class TestV3FortyK(unittest.TestCase):
+    suffix = "-40k"
+    updates = 40_000
+
+    def test_pretraining_matches_full_recipe(self):
+        for arm in ("", "-predtok"):
+            with self.subTest(arm=arm):
+                full, short = shipped(f"pretrain-{V3}{arm}.yaml"), shipped(f"pretrain-{V3}{arm}{self.suffix}.yaml")
+                self.assertEqual(differing(full, short), {"optimization.epochs", "meta.save_every_freq"})
+                opt = short["optimization"]
+                self.assertEqual(opt["ipe"] * opt["epochs"], self.updates)
+                for epoch in (100, opt["epochs"]):
+                    self.assertEqual(epoch % short["meta"]["save_every_freq"], 0)
+
+    def test_schedules_match_full_run_prefix(self):
+        from app.vjepa_2_1.utils import init_opt
+
+        enc, pred = torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)
+        for arm in ("", "-predtok"):
+            traces = []
+            for name in (f"pretrain-{V3}{arm}.yaml", f"pretrain-{V3}{arm}{self.suffix}.yaml"):
+                opt = shipped(name)["optimization"]
+                _, _, lr, wd = init_opt(
+                    is_anneal=False, encoder=enc, predictor=pred, iterations_per_epoch=opt["ipe"],
+                    start_lr=opt["start_lr"], ref_lr=opt["lr"], final_lr=opt["final_lr"], warmup=opt["warmup"],
+                    num_epochs=opt["epochs"], ipe_scale=opt["ipe_scale"], wd=opt["weight_decay"],
+                    final_wd=opt["final_weight_decay"])
+                ema = opt["ema"]
+                n = opt["ipe"] * opt["epochs"] * opt["ipe_scale"]   # the trainer's EMA ramp
+                traces.append([(lr.step(), wd.step(), ema[0] + i * (ema[1] - ema[0]) / n) for i in range(self.updates)])
+            self.assertEqual(traces[0], traces[1])
+
+    def test_arms_differ_only_in_the_predictor_conditioning(self):
+        for stage in ("pretrain", "cooldown"):
+            with self.subTest(stage=stage):
+                base, arm = shipped(f"{stage}-{V3}{self.suffix}.yaml"), shipped(f"{stage}-{V3}-predtok{self.suffix}.yaml")
+                expected = {"folder", "meta.wandb_run_name", "model.predictor_conditioning.labels",
+                            "model.predictor_conditioning.unknown_prob"}
+                if stage == "cooldown":
+                    expected.add("optimization.anneal_ckpt")
+                self.assertEqual(differing(base, arm), expected)
+
+    def test_cooldown_uses_fixed_snapshot_and_own_folder(self):
+        for arm in ("", "-predtok"):
+            with self.subTest(arm=arm):
+                pre = shipped(f"pretrain-{V3}{arm}{self.suffix}.yaml")
+                cool, cool160 = shipped(f"cooldown-{V3}{arm}{self.suffix}.yaml"), shipped(f"cooldown-{V3}{arm}.yaml")
+                self.assertEqual(differing(cool160, cool), {"folder", "meta.wandb_run_name", "optimization.anneal_ckpt",
+                                                            "meta.save_every_freq"})
+                last = pre["optimization"]["epochs"]
+                self.assertEqual(cool["optimization"]["anneal_ckpt"], os.path.join(pre["folder"], f"e{last}.pth.tar"))
+                self.assertEqual(cool["folder"], cool160["folder"] + self.suffix)
+                self.assertEqual(cool["optimization"]["epochs"] * cool["optimization"]["ipe"], 6000)
+                self.assertNotEqual(cool["meta"]["wandb_run_name"], cool160["meta"]["wandb_run_name"])
+                self.assertEqual(cool["optimization"]["epochs"] % cool["meta"]["save_every_freq"], 0)
+                for section in ("data", "data_aug", "mask"):
+                    self.assertEqual(cool[section], pre[section], section)
+
+
+class TestV3EightyK(TestV3FortyK):
+    suffix = "-80k"
+    updates = 80_000
 
 
 class Mixed(torch.utils.data.Dataset):

@@ -824,13 +824,13 @@ def main(args, resume_preempt=False):
         log_dir=None,
         temporal_padding=temporal_padding,
         loader_timeout=loader_timeout,
-        # Each sample's label becomes its [view id, acquisition id] (only with the option).
+        # Each sample's label becomes its [view id, acquisition id, kind id] (only with the option).
         conditioning_labels=None if predictor_conditioning is None else predictor_conditioning["labels"],
     )
     conditioning_generator = None
     if predictor_conditioning is not None:
         # The drop to `unknown` draws from its own generator, seeded from (seed, rank): the ranks drop different ids,
-        # and no other random stream changes. Not saved: a resumed run draws a new sequence.
+        # and no other random stream changes. Not saved: a resumed run restarts the same sequence (on other batches).
         conditioning_generator = torch.Generator(device=device)
         conditioning_generator.manual_seed(int(np.random.SeedSequence([int(seed), int(rank)]).generate_state(1)[0]))
         summary = getattr(unsupervised_loader.dataset, "conditioning_summary", None)
