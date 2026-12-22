@@ -22,8 +22,9 @@ nearest to `start + k × step`. Every clip then covers the same time at the same
 - No frame is read twice: the step is never below 1. A video slower than the target is read frame by frame.
 - Training draws a random start among the positions where the whole clip fits; evaluation always starts at frame 0,
   so it is deterministic.
-- A video too short for the clip is read from frame 0 at the same step as far as it goes, then padded with black
-  frames (clip index -1), as before.
+- A video too short for the clip is read from frame 0 at the same step as far as it goes, then filled as
+  `temporal_padding` says: black frames (clip index -1, the default), the clip's own frames again (`loop`), or the
+  video played in a loop at the same fractional step (`cycle`).
 - A video without a usable frame rate is read frame by frame, as before.
 
 The option is **off by default**. Without it every loader reads exactly the frames it read before (a test checks the
@@ -48,7 +49,13 @@ probe would read: the same rate, the same short-video padding and the same train
 upstream `init_data(data="VideoGroupDataset")` path is refused; use the multi-view probe.
 
 Short clips are filled as `temporal_padding` says ([temporal_padding.md](temporal_padding.md)), with the option on
-as without it: black frames at clip index -1, or under `loop` the clip's own real frames again from its start.
+as without it: black frames at clip index -1, under `loop` the clip's own real frames again from its start, or under
+`cycle` the video read as a loop at the same step. `cycle` uses the rule of the whole-step sampler with the
+fractional step (`cyclic_clip_indices`: position k is the frame nearest to `phase + k x step`, modulo the length of
+the video or of its segment); with a whole step it gives the whole-step sampler's indices for every video both
+samplers find too short. For example a 31-frame loop at 25 fps read at 12 fps (step 2.083) gives frames 0, 2, 4, 6,
+8, 10, 13, 15, 17, 19, 21, 23, 25, 27, 29 and then 0 again, where `black` gives the same 15 frames and one black
+frame (`tests/datasets/test_fractional_cycle.py`).
 
 ## What changes when it is on
 
@@ -62,5 +69,6 @@ as without it: black frames at clip index -1, or under `loop` the clip's own rea
   `clip_sampling`), and a resume with other settings is refused. A checkpoint written before the record resumes only
   with the option off; to switch an existing run to the option, start a new run from its weights.
 - **Encoder and probe should agree.** An encoder pretrained at 12 fps should be probed, and its token cache built,
-  at 12 fps with the same option.
+  at 12 fps with the same option. The pretraining feature monitor reads its clips with the run's option; for
+  saved checkpoints, give `run_monitor_offline` `--fractional-frame-step`.
 - The manifest builder's `needs_padding` flag (`data/build_manifests.py`) still uses the whole-step rule.

@@ -40,7 +40,9 @@ reasons), `flagged_ids.csv` and `MANIFEST.json` (inputs and sha256, vendor polic
 
 `snippet` writes the `data:` keys of a mixed run: `datasets`, `datasets_weights` (the stills manifest gets
 `--share` of the weight; with --video-snippet the view-family weights share the rest in their proportions),
-`dataset_fpcs` and `stills` (the section the trainer checks).
+`dataset_fpcs` and `stills` (the section the trainer checks). By default a still is a static clip as long as the
+video clips (v2); `--still-frames 2` (the tubelet size) makes it a 2-frame clip of one tubelet, with its own
+`dataset_fpcs` entry and `stills.frames: 2` (encoder v3, docs/encoder_v3.md).
 """
 
 import argparse
@@ -362,12 +364,19 @@ def snippet(args):
             raise SystemExit("--video-manifest needs --frames.")
         datasets, weights, fpcs, frames = [os.path.abspath(args.video_manifest)], [1 - args.share], [args.frames], \
             args.frames
+    still_frames = frames if args.still_frames is None else args.still_frames
     out = {"datasets": [*datasets, stills_manifest], "datasets_weights": [*weights, args.share],
-           "dataset_fpcs": [*fpcs, frames],
+           "dataset_fpcs": [*fpcs, still_frames],
            "stills": {"manifest": stills_manifest, "share": args.share, "vendors": built["vendors_allowed"]}}
-    stills_check.check_stills_config(out)
+    if args.still_frames is not None:
+        out["stills"]["frames"] = args.still_frames
+    try:
+        stills_check.check_stills_config(out)
+    except stills_check.StillsCheckError as e:
+        raise SystemExit(f"--still-frames: {e}")
     with open(args.out, "x") as f:
-        f.write(f"# {stills_check.STAGE_VERSION} snippet: stills share {args.share}, {frames} frames per clip. "
+        f.write(f"# {stills_check.STAGE_VERSION} snippet: stills share {args.share}, {frames} frames per clip, "
+                f"{still_frames} frames per still. "
                 "Paste under `data:` (replaces datasets, datasets_weights, dataset_fpcs).\n")
         yaml.safe_dump(out, f, sort_keys=False)
     print(f"[snippet] {len(out['datasets'])} manifests, stills share {args.share} -> {args.out}")
@@ -404,6 +413,8 @@ def parse_args(argv=None):
     s.add_argument("--video-manifest", help="one video manifest (train.csv)")
     s.add_argument("--video-snippet", help="datasets_snippet_<N>f.yaml of the view families")
     s.add_argument("--frames", type=int, help="frames per clip (required with --video-manifest)")
+    s.add_argument("--still-frames", type=int, help="frames per still clip: the tubelet size (2) for one-tubelet "
+                   "stills (v3); default: as long as the video clips (v2)")
     s.add_argument("--out", required=True)
     return p.parse_args(argv)
 

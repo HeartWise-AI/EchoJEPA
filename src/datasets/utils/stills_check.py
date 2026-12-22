@@ -5,8 +5,9 @@
 `data/retrain_stills.py build` writes a stills folder (outside the repository):
 
 - `stills.csv`: one `<png_path> 0` row per kept still (the `VideoDataset` manifest format). `VideoDataset` reads
-  an image row as one frame repeated to the clip length (`get_item_image`), so the encoder sees a still as a
-  static clip of the same length as the video clips;
+  an image row as one frame repeated to its manifest's clip length (`get_item_image`), so the encoder sees a still
+  as a static clip: as long as the video clips (v2), or, with `data.stills.frames` set to `data.tubelet_size`, a
+  2-frame clip of one tubelet, a single temporal token (v3). No frame rate applies to a still;
 - `stills_kept.parquet`: one row per kept still (still_id, png_path, patient_id, study_id, year, manufacturer,
   archive_split, ...);
 - `flagged_ids.csv`: every still id an OCR PHI sample flagged (any status other than clean), all removed;
@@ -285,18 +286,21 @@ def verify_stills_dir(manifest_csv, vendors=None, exclusion_csv=None):
 
 def check_stills_config(cfgs_data):
     """Validate `data.stills` against the rest of `data`. Returns None without a `stills` section, else
-    {"index", "manifest", "share", "vendors"}.
+    {"index", "manifest", "share", "vendors", "frames"}.
 
-    `stills: {manifest, share, vendors}`: `manifest` must be one of `datasets` (exactly once); `datasets_weights`
-    must be set and give it `share` of the samples (weight / sum of weights; `VideoDataset` spreads each manifest's
-    weight evenly over its rows); its `dataset_fpcs` entry must be the longest clip length, so a still is a static
-    clip as long as the video clips; `vendors` is the allow-list the stills manifest must have been built with."""
+    `stills: {manifest, share, vendors[, frames]}`: `manifest` must be one of `datasets` (exactly once);
+    `datasets_weights` must be set and give it `share` of the samples (weight / sum of weights; `VideoDataset` spreads
+    each manifest's weight evenly over its rows); `vendors` is the allow-list the stills manifest must have been built
+    with. Without `frames` (v2), the stills' `dataset_fpcs` entry must be the longest clip length, so a still is a
+    static clip as long as the video clips. `frames` names the stills' clip length explicitly and must equal their
+    `dataset_fpcs` entry: either that longest length, or `data.tubelet_size` (default 2), a still as one tubelet
+    (v3: a 1 x H x W token grid, masked in space only)."""
     stills = cfgs_data.get("stills")
     if stills is None:
         return None
     if not isinstance(stills, dict):
-        raise StillsCheckError("data.stills must be a mapping {manifest, share, vendors}.")
-    unknown = set(stills) - {"manifest", "share", "vendors"}
+        raise StillsCheckError("data.stills must be a mapping {manifest, share, vendors[, frames]}.")
+    unknown = set(stills) - {"manifest", "share", "vendors", "frames"}
     missing = {"manifest", "share", "vendors"} - set(stills)
     if unknown or missing:
         raise StillsCheckError(f"data.stills: unknown keys {sorted(unknown)}, missing keys {sorted(missing)}.")
@@ -328,10 +332,22 @@ def check_stills_config(cfgs_data):
     fpcs = list(cfgs_data.get("dataset_fpcs") or [])
     if len(fpcs) != len(datasets):
         raise StillsCheckError("dataset_fpcs needs one entry per manifest.")
-    if fpcs[index] != max(fpcs):
-        raise StillsCheckError(f"The stills manifest has {fpcs[index]} frames per clip; it must have the longest "
-                               f"clip length ({max(fpcs)}), so that a still is a static clip as long as the videos.")
-    return {"index": index, "manifest": manifest, "share": float(share), "vendors": sorted(vendors)}
+    frames = stills.get("frames")
+    if frames is None:
+        if fpcs[index] != max(fpcs):
+            raise StillsCheckError(f"The stills manifest has {fpcs[index]} frames per clip; it must have the longest "
+                                   f"clip length ({max(fpcs)}), so that a still is a static clip as long as the "
+                                   "videos (or set data.stills.frames to the tubelet size for one-tubelet stills).")
+    else:
+        tubelet = cfgs_data.get("tubelet_size", 2)
+        if isinstance(frames, bool) or not isinstance(frames, int) or frames not in (tubelet, max(fpcs)):
+            raise StillsCheckError(f"data.stills.frames must be the tubelet size ({tubelet}: one temporal token) or "
+                                   f"the longest clip length ({max(fpcs)}), got {frames!r}.")
+        if fpcs[index] != frames:
+            raise StillsCheckError(f"data.stills.frames is {frames} but the stills manifest's dataset_fpcs entry is "
+                                   f"{fpcs[index]}.")
+    return {"index": index, "manifest": manifest, "share": float(share), "vendors": sorted(vendors),
+            "frames": int(fpcs[index])}
 
 
 def check_training_stills(cfgs_data, exclusion_csv):
@@ -358,7 +374,8 @@ def check_training_stills(cfgs_data, exclusion_csv):
     if not exclusion_csv:
         raise StillsCheckError("data.stills needs data.exclusion_list: the stills are checked against it.")
     record = verify_stills_dir(stills_manifest, vendors=cfg["vendors"], exclusion_csv=exclusion_csv)
-    record.update(share=cfg["share"], datasets_index=cfg["index"])
+    # `frames`: the static clip length of a still (no frame rate or frame step applies to it).
+    record.update(share=cfg["share"], datasets_index=cfg["index"], frames=cfg["frames"])
     return record
 
 
@@ -368,6 +385,8 @@ def run_record_entry(stills):
     if not stills or not isinstance(stills, dict):
         return None
     entry = {"manifest": stills.get("manifest"), "share": stills.get("share"), "vendors": stills.get("vendors")}
+    if stills.get("frames") is not None:  # recorded only when set, so the records of v2 runs do not change.
+        entry["frames"] = stills.get("frames")
     manifest = stills.get("manifest")
     try:
         stills_dir = os.path.dirname(os.path.abspath(manifest))

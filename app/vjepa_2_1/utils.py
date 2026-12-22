@@ -15,7 +15,7 @@ import torch
 import torch.nn.functional as F
 import yaml
 from app.vjepa_2_1.wrappers import MultiSeqWrapper, PredictorMultiSeqWrapper
-from src.datasets.utils import frame_sampling
+from src.datasets.utils import clip_conditioning, frame_sampling
 from src.datasets.utils.stills_check import run_record_entry as stills_run_record_entry
 from src.masks.utils import apply_masks
 from src.utils.checkpoint_loader import robust_checkpoint_loader
@@ -122,6 +122,9 @@ def load_checkpoint(
     scaler,
     is_anneal=False,
     clip_sampling=None,
+    predictor_conditioning=None,
+    accept_new_labels=False,
+    clip_lengths=None,
 ):
     """Resume training from a checkpoint of this trainer: model weights, optimizer and scaler
     state, and the epoch (0 when a cooldown starts from `anneal_ckpt`). Also returns the
@@ -134,11 +137,18 @@ def load_checkpoint(
     With `clip_sampling` (this run's `frame_sampling.sampling_record`), a resume of a checkpoint trained with
     other clip-sampling settings is refused (`frame_sampling.check_resume`). A cooldown starting from
     `anneal_ckpt` (`is_anneal`) is a new phase, not a resume, and is not checked.
+
+    `predictor_conditioning` is this run's `clip_conditioning.checkpoint_record` (None: the option is off). A
+    resume AND a cooldown are refused when the checkpoint's conditioning differs (`clip_conditioning.check_resume`;
+    another labels table only with `accept_new_labels`): the predictor and the meaning of its ids stay those of the
+    run. `clip_lengths` (`clip_lengths_record`) is checked the same way (`check_clip_lengths`).
     """
     logger.info(f"Loading {r_path}")
     checkpoint = robust_checkpoint_loader(r_path, map_location=torch.device("cpu"), weights_only=True)
     if clip_sampling is not None and not is_anneal:
         frame_sampling.check_resume(checkpoint, clip_sampling, r_path)
+    clip_conditioning.check_resume(checkpoint, predictor_conditioning, r_path, accept_new_labels=accept_new_labels)
+    check_clip_lengths(checkpoint, clip_lengths, r_path)
     needed = ["encoder", "predictor", "opt", "scaler"]
     needed += [] if target_encoder is None else ["target_encoder"]
     needed += [] if is_anneal else ["epoch"]
@@ -198,8 +208,53 @@ def _load_matching_shapes(model, state, name):
         raise RuntimeError(f"No {name} tensor matched the checkpoint.")
 
 
+# Checkpoints of a run with several distinct clip lengths hold their order (`clip_lengths_record`) under this key:
+# a clip length's position in it is its predictor mask token.
+CLIP_LENGTHS_KEY = "clip_lengths"
+
+
+def clip_lengths_record(dataset_fpcs):
+    """The distinct clip lengths of `dataset_fpcs` in order (the mask-token order), or None with a single length
+    (nothing to record: every checkpoint written before the record holds one)."""
+    order = [int(f) for f in dict.fromkeys(dataset_fpcs)]
+    return order if len(order) > 1 else None
+
+
+def check_clip_lengths(checkpoint, current, path="the checkpoint"):
+    """Refuse a checkpoint (resume, cooldown or `init_checkpoint`) whose distinct clip lengths are in another order
+    than this run's (`current`, from `clip_lengths_record`): its predictor mask tokens would be swapped silently. A
+    checkpoint without the record was written by a single-length run, or before the record existed: it loads as
+    before (with a warning when this run has several lengths)."""
+    saved = checkpoint.get(CLIP_LENGTHS_KEY)
+    if saved is None:
+        if current is not None:
+            logger.warning(f"{path} records no clip-length order; this run's mask tokens follow {current}.")
+        return
+    if list(saved) != (current or []):
+        raise ValueError(f"{path} was trained with the clip lengths {list(saved)} (mask tokens in this order) and this "
+                         f"run has {current or 'one clip length'}: keep the order of `data.dataset_fpcs`.")
+
+
+def predictor_conditioning_kwargs(cfg):
+    """`init_video_model` arguments for `model.predictor_conditioning` (`cfg`): None or absent is off (no
+    embedding); any other value must be a valid section (`clip_conditioning.from_config`, which refuses `{}` and
+    `false`). Only the model's shape: the labels table is not read."""
+    on = clip_conditioning.from_config(cfg) is not None
+    return {"num_view_classes": clip_conditioning.NUM_VIEWS if on else 0,
+            "num_acquisition_classes": clip_conditioning.NUM_ACQUISITIONS if on else 0,
+            "num_kind_classes": clip_conditioning.NUM_KINDS if on else 0}
+
+
+def predictor_conditioning_keys(predictor):
+    """The state_dict keys of a predictor's conditioning embeddings (`model.predictor_conditioning`); empty without
+    the option."""
+    return [k for k in predictor.state_dict() if k.split(".")[-1] in ("view_embed", "acquisition_embed",
+                                                                        "kind_embed")]
+
+
 def load_pretrained_weights(r_path, encoder, predictor, target_encoder, encoder_key="encoder",
-                            partial_predictor=False, partial_encoder=False):
+                            partial_predictor=False, partial_encoder=False, fresh_predictor_conditioning=False,
+                            clip_lengths=None):
     """Initialize model weights from another run. Loads encoder, predictor, and
     target encoder weights strictly while keeping the optimizer and schedule fresh.
     Call before wrapping models in DDP.
@@ -211,11 +266,17 @@ def load_pretrained_weights(r_path, encoder, predictor, target_encoder, encoder_
         partial_predictor: load only the predictor tensors whose shapes match. Needed when the
             source predictor was trained for another target (e.g. Meta's ViT-L distilled from
             ViT-G predicts 1664-d ViT-G features, while deep self-supervision needs 4 x 1024).
+        fresh_predictor_conditioning: this run's predictor has conditioning embeddings
+            (`model.predictor_conditioning`) and the source predictor has none: load every other
+            predictor tensor strictly and keep the embeddings at their (zero) start. Must be asked
+            for (`meta.init_predictor_conditioning_fresh`); without it such a source is refused.
+        clip_lengths: this run's `clip_lengths_record`; a source recording another order is refused.
     """
     logger.info(f"Initialising weights from {r_path}")
     # Load the checkpoint into CPU memory first rather than immediately putting everything
     # onto the GPU, which is safer (avoid suddenly allocating GPU memory while loading).
     checkpoint = robust_checkpoint_loader(r_path, map_location=torch.device("cpu"), weights_only=True)
+    check_clip_lengths(checkpoint, clip_lengths, r_path)
     ema_key = "target_encoder" if "target_encoder" in checkpoint else "ema_encoder"
     if encoder_key == "ema":
         encoder_key = ema_key
@@ -233,6 +294,20 @@ def load_pretrained_weights(r_path, encoder, predictor, target_encoder, encoder_
         state = {k.removeprefix("module."): v for k, v in checkpoint[key].items()}
         if name == "predictor" and partial_predictor:
             _load_matching_shapes(model, state, name)
+            continue
+        conditioning = predictor_conditioning_keys(model) if name == "predictor" else []
+        if conditioning and not any(k in state for k in conditioning):
+            if not fresh_predictor_conditioning:
+                raise RuntimeError(
+                    f"{r_path}: its predictor has no view/acquisition embeddings and this run's predictor has them "
+                    "(model.predictor_conditioning). Set meta.init_predictor_conditioning_fresh: true to load every "
+                    "other predictor tensor and start the embeddings at zero.")
+            if set(state) != set(model.state_dict()) - set(conditioning):
+                raise RuntimeError(f"{r_path}: `{key}` does not match the predictor built from this config "
+                                   "(other than its conditioning embeddings).")
+            model.load_state_dict(state, strict=False)  # shapes are still checked
+            logger.info(f"Loaded predictor from `{key}`, strict except the conditioning embeddings "
+                        f"{conditioning}, which start at zero.")
             continue
         if name != "predictor" and partial_encoder:
             _load_encoder_from_v2(model, state, name)
@@ -490,7 +565,30 @@ def feature_spread(features, valid=None):
     return float(clip_cosine), float(effective_rank)
 
 
-def level_losses(z, h, masks, valid, embed_dim, loss_exp):
+# `loss.group_weighting`: how the loss terms of the clip-length groups of a batch (one group per distinct
+# `dataset_fpcs` entry present) are combined. `equal` (upstream, the default): every (group, mask) term counts the
+# same, whatever the group's size. `samples`: each group weighs its share of the batch's clips.
+GROUP_WEIGHTINGS = ("equal", "samples")
+
+
+def validate_group_weighting(value):
+    """Return `value` if it is a `loss.group_weighting` mode, else raise."""
+    if value not in GROUP_WEIGHTINGS:
+        raise ValueError(f"loss.group_weighting must be one of {GROUP_WEIGHTINGS}, got {value!r}.")
+    return value
+
+
+def clip_group_weights(group_sizes, mode):
+    """The weight of each clip-length group in the loss, or None for upstream's equal (group, mask) average. None as
+    well with a single group, where both modes are the same loss: the upstream code path then runs unchanged.
+    `samples`: group i weighs (clips in group i) / (clips in the batch)."""
+    if validate_group_weighting(mode) == "equal" or len(group_sizes) < 2:
+        return None
+    total = float(sum(group_sizes))
+    return [n / total for n in group_sizes]
+
+
+def level_losses(z, h, masks, valid, embed_dim, loss_exp, group_weights=None):
     """Prediction loss of each distilled encoder level, for the logs only.
 
     `z` and `h` hold the levels side by side along the last axis (`embed_dim` each, the
@@ -503,12 +601,14 @@ def level_losses(z, h, masks, valid, embed_dim, loss_exp):
         masks: indices of the predicted tokens, [clip length][mask] -> [B, K].
         valid: token-validity masks, [clip length] -> [B, N, 1].
 
+        group_weights: optional weight of each clip length (`clip_group_weights`), as in the training loss.
+
     Returns:
         A list of L floats, shallowest level first.
     """
     with torch.no_grad():
         totals, n = None, 0
-        for zi, hi, mi, vi in zip(z, h, masks, valid):
+        for i, (zi, hi, mi, vi) in enumerate(zip(z, h, masks, valid)):
             hm = apply_masks(hi, mi, concat=False)
             vm = apply_masks(vi, mi, concat=False)
             for zij, hij, vij in zip(zi, hm, vm):
@@ -516,8 +616,12 @@ def level_losses(z, h, masks, valid, embed_dim, loss_exp):
                     masked_l1_loss(zl.float(), hl.float(), loss_exp, valid=vij)
                     for zl, hl in zip(zij.split(embed_dim, dim=-1), hij.split(embed_dim, dim=-1))
                 ])
+                if group_weights is not None:  # the group's weight, shared by its masks
+                    terms = terms * (group_weights[i] / len(zi))
                 totals = terms if totals is None else totals + terms
                 n += 1
+        if group_weights is not None:
+            return [float(t) for t in totals]
         return [float(t) for t in totals / max(n, 1)]
 
 
@@ -528,7 +632,7 @@ def _std_over_rows(x):
     return float(x.float().std(dim=0).mean())
 
 
-def teacher_student_diagnostics(z, h, masks, valid, embed_dim, loss_exp):
+def teacher_student_diagnostics(z, h, masks, valid, embed_dim, loss_exp, group_weights=None):
     """Cheap per-step checks of the target (teacher) features and the predictions, for the logs only.
 
     Returns a dict of floats:
@@ -573,7 +677,7 @@ def teacher_student_diagnostics(z, h, masks, valid, embed_dim, loss_exp):
             "pred_target_std_ratio": ratio,
         }
         if n_levels > 1:
-            for i, value in enumerate(level_losses(z, h, masks, valid, embed_dim, loss_exp)):
+            for i, value in enumerate(level_losses(z, h, masks, valid, embed_dim, loss_exp, group_weights)):
                 out[f"loss_pred_level{i}"] = value
         return out
 
@@ -760,7 +864,10 @@ def colour_fix_setting():
 
 def run_record(args, repo_dir):
     """What a training job ran: code commit, config checksum, the training manifests (paths and checksums), the
-    colour-fix setting, the stills settings (`data.stills`: share, vendor allow-list, MANIFEST.json checksum) and,
+    colour-fix setting, the stills settings (`data.stills`: share, vendor allow-list, MANIFEST.json checksum), the
+    clip sampling (`fps`, `fractional_frame_step`, `temporal_padding`, `dataset_fpcs`), the predictor conditioning
+    (`model.predictor_conditioning`: vocabularies, drop probability, labels checksum; None when off), the loss
+    weighting of the clip-length groups (`loss.group_weighting`) and,
     when the feature monitor is on, its clip and label files (paths and checksums). Kept on
     the training machine; never sent to W&B."""
     import datetime
@@ -785,6 +892,14 @@ def run_record(args, repo_dir):
         "monitor": monitor_files,
         # `data.stills`: share, vendor allow-list and the stills manifest's MANIFEST.json checksum (None without).
         "stills": stills_run_record_entry(data.get("stills")),
+        # As the loader reads clips (stills are static clips: no frame rate applies to them).
+        "clip_sampling": {**frame_sampling.sampling_record(data.get("fps"), data.get("fractional_frame_step", False)),
+                          "temporal_padding": data.get("temporal_padding", "black"),
+                          "dataset_fpcs": data.get("dataset_fpcs")},
+        "predictor_conditioning": clip_conditioning.run_record_entry((args.get("model") or {}).get(
+            "predictor_conditioning")),
+        # How the clip-length groups of a batch share the loss (`loss.group_weighting`, default upstream's `equal`).
+        "loss_group_weighting": (args.get("loss") or {}).get("group_weighting", "equal"),
         "colour_fix": colour_fix_setting(),
         "init_checkpoint": meta.get("init_checkpoint"),
         "anneal_ckpt": opt.get("anneal_ckpt") if opt.get("is_anneal") else None,
@@ -836,6 +951,9 @@ def init_video_model(
     interpolate_rope=False,
     modality_embedding=False,
     n_output_distillation=4,
+    num_view_classes=0,
+    num_acquisition_classes=0,
+    num_kind_classes=0,
 ):
     encoder = video_vit.__dict__[model_name](
         img_size=crop_size,
@@ -887,6 +1005,10 @@ def init_video_model(
         modality_embedding=modality_embedding,
         img_temporal_dim_size=img_temporal_dim_size,
         n_output_distillation=n_output_distillation,
+        # Predictor-only view / acquisition / kind embeddings (`model.predictor_conditioning`); 0: none, as before.
+        num_view_classes=num_view_classes,
+        num_acquisition_classes=num_acquisition_classes,
+        num_kind_classes=num_kind_classes,
     )
     predictor = PredictorMultiSeqWrapper(predictor)
 

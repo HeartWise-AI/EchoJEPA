@@ -235,5 +235,58 @@ class TestGlobalSampleWeightedMeanSingleProcess(unittest.TestCase):
         self.assertTrue(means[1][0] != means[1][0])
 
 
+class TestInitDistributedPort(unittest.TestCase):
+    """`init_distributed` takes MASTER_PORT from the environment when set (two jobs on one machine), and a
+    multi-process job whose init fails stops instead of continuing as independent single processes."""
+
+    def setUp(self):
+        self._saved = {k: os.environ.get(k) for k in ("MASTER_PORT", "MASTER_ADDR")}
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def _init(self, rank_and_world_size, fail=False):
+        from unittest import mock
+
+        from src.utils import distributed
+
+        seen = {}
+
+        def fake_init(**kwargs):
+            seen["port"] = os.environ["MASTER_PORT"]
+            if fail:
+                raise RuntimeError("address already in use")
+
+        with mock.patch.object(distributed.torch.distributed, "init_process_group", side_effect=fake_init), \
+                mock.patch.object(distributed.dist, "is_initialized", return_value=False):
+            result = distributed.init_distributed(rank_and_world_size=rank_and_world_size)
+        return seen, result
+
+    def test_default_port_without_environment(self):
+        os.environ.pop("MASTER_PORT", None)
+        seen, result = self._init((0, 2))
+        self.assertEqual(seen["port"], "37129")
+        self.assertEqual(result, (2, 0))
+
+    def test_environment_port_wins(self):
+        os.environ["MASTER_PORT"] = "37139"
+        seen, _ = self._init((1, 2))
+        self.assertEqual(seen["port"], "37139")
+
+    def test_failed_multi_process_init_raises(self):
+        os.environ["MASTER_PORT"] = "37139"
+        with self.assertRaisesRegex(RuntimeError, "port 37139 failed"):
+            self._init((0, 2), fail=True)
+
+    def test_failed_single_process_init_falls_back(self):
+        os.environ.pop("MASTER_PORT", None)
+        _, result = self._init((0, 1), fail=True)
+        self.assertEqual(result, (1, 0))
+
+
 if __name__ == "__main__":
     unittest.main()

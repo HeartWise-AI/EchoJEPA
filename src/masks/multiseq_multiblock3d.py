@@ -198,8 +198,10 @@ class _MaskGenerator(object):
                     mask_e *= self._sample_block_mask(p_size)
                 mask_e = mask_e.flatten()
 
-                mask_p = torch.argwhere(mask_e == 0).squeeze()
-                mask_e = torch.nonzero(mask_e).squeeze()
+                # `squeeze(-1)`, not `squeeze()`: a mask of exactly one token stays 1-D. With one temporal token (a
+                # 2-frame still clip) a context of one token is possible, and upstream's 0-d tensor had no len().
+                mask_p = torch.argwhere(mask_e == 0).squeeze(-1)
+                mask_e = torch.nonzero(mask_e).squeeze(-1)
 
                 empty_context = len(mask_e) == 0
                 if not empty_context:

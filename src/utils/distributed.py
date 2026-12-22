@@ -42,15 +42,21 @@ def init_distributed(port=37129, rank_and_world_size=(None, None)):
             world_size, rank = 1, 0
             return world_size, rank
 
+    explicit = rank_and_world_size != (None, None)
     try:
         # `MASTER_PORT` in the environment overrides the default, so two jobs on one host do not collide.
         os.environ["MASTER_PORT"] = os.environ.get("MASTER_PORT", str(port))
-        torch.distributed.init_process_group(backend="nccl", 
-                                             world_size=world_size, 
+        torch.distributed.init_process_group(backend="nccl",
+                                             world_size=world_size,
                                              rank=rank,
                                              timeout=timedelta(seconds=1800),
                                             )
     except Exception as e:
+        if explicit and world_size > 1:
+            # A multi-process job given its rank and world size must not continue as independent single
+            # processes (each would train alone into the same folder). A busy port is the usual cause.
+            raise RuntimeError(
+                f"Rank {rank}: distributed init on port {os.environ['MASTER_PORT']} failed ({e}).") from e
         world_size, rank = 1, 0
         logger.info(f"Rank: {rank}. Distributed training not available {e}")
 

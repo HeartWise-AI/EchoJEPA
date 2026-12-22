@@ -141,6 +141,21 @@ class BuildMonitorTest(unittest.TestCase):
         _, _, _, labels = self.build("out", "--views", self.fx.paths["views"], "--clips", "1000")
         self.assertEqual(set(labels.view), {"A4C", "PLAX"})
 
+    def test_view_labels_merged_to_their_parent_classes(self):
+        # s5-style labels (finer classes) become the 20 parent classes the monitor's view probe then scores.
+        videos = pd.read_csv(self.fx.paths["videos"])
+        fine = {"A4C": "A4C", "A2C": "A2C", "PLAX": "PLAX_ZOOM_AV", "PSAX": "PSAX_MID", "OTHER": "OTHER"}
+        self.fx.write("views", videos[["video_path"]].assign(view=videos.view.map(fine)))
+        info, _, _, labels = self.build("out", "--views", self.fx.paths["views"], "--view-parents")
+        self.assertTrue(set(labels.view) <= {"A4C", "A2C", "PLAX_ZOOM", "PSAX"})
+        self.assertIn("PSAX", set(labels.view))
+        self.assertTrue(info["parameters"]["view_parents"])
+        _, _, _, unmerged = self.build("raw", "--views", self.fx.paths["views"])
+        self.assertIn("PSAX_MID", set(unmerged.view))
+        self.fx.write("views", videos[["video_path"]].assign(view="NOT_A_VIEW"))
+        with self.assertRaisesRegex(SystemExit, "--view-parents"):
+            self.build("bad", "--views", self.fx.paths["views"], "--view-parents")
+
     def test_exclusion_is_required_and_outputs_stay_outside_the_repository(self):
         with self.assertRaisesRegex(SystemExit, "exclusion"):
             bpm.build(self.fx.args("a", "--exclusion", os.path.join(self.tmp.name, "nope.csv")))
