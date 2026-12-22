@@ -29,6 +29,18 @@ Steps (outputs hold report text and patient identifiers: keep them on the NAS, o
         --work-dir <dir> --out <clean_labels_v2.parquet>
 
 `judge morph` covers the unicuspid and quadricuspid reports that the 2026-12-10 bicuspid run's pattern skipped.
+
+Labels v2.1 (`assemble --mask-ross-transplant`, Robert 2026-12-16; off by default, and then the output is labels v2
+exactly): a Ross procedure (the pulmonary autograft replaces the aortic valve) and a heart transplant (the native valve
+is gone) are masked like a prosthesis: the report that states one and every later study of the patient. They are found
+by sentence patterns (no judge) over the report's narrative fields (`ROSS_TRANSPLANT_FIELDS`, the indication
+included); a planned or discussed procedure, a relative's, a denied one, another organ's transplant and a vascular
+graft do not count. `bav_label_reason` is then `prosthesis`, else `ross`, else `transplant` (in this order when
+several apply); `av_replaced` covers the three. A tricuspid or denied report inside a Ross or transplant window is not
+counted against a BAV patient (`bav_patient_conflict`); a bicuspid report there still makes the patient BAV. The new
+columns are `av_ross_report`, `heart_transplant_report` (the report states it) and `av_ross_window`,
+`heart_transplant_window` (that report or a later one). `--summary-dir` writes the summary files elsewhere than the
+work dir (default: the work dir).
 """
 
 import argparse
@@ -50,6 +62,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import report_label_prompts as P  # noqa: E402
 
 VERSION = "2026-12-11 labels v2 (per-patient BAV, 3-class effusion)"
+VERSION_V2_1 = "2026-12-16 labels v2.1 (labels v2 + Ross procedure and heart transplant masked like a prosthesis)"
 MODEL = "claude-haiku-5-5"
 AV, CONCL, PERI, IND = "Aortic valve findings", "Report conclusions findings", "Pericardium findings", "MHI Indications cliniques findings"
 
@@ -189,22 +202,134 @@ def prosthesis_regex(av, concl):
         any(P._PROSTH.search(x) and re.search(r"aort|TAVI|TAVR|RVA", x, re.I) and not P._NOT_AV.search(x) for x in s_co)
 
 
-def patient_bav_labels(patient, date, definite, uncertain, contra, prosthesis, has_text):
-    """Per-study BAV label (1, 0 or NaN) and reason from per-report evidence; all inputs are aligned Series."""
+# ---------------------------------------------------------------- Ross procedure and heart transplant (labels v2.1)
+
+# Narrative fields the Ross and transplant patterns read (a transplant is often stated in the indication or in a
+# chamber's findings only). Not read: the referring clinic, the physician, the technical quality, the graded columns.
+ROSS_TRANSPLANT_FIELDS = (
+    IND, CONCL, AV, "Pulmonary valve findings", "Aorta findings", "Left ventricule findings", "Left atrial findings",
+    "Right Atrial findings", "Right ventricule findings", "Mitral valve findings", "Tricuspid valve findings",
+    "Inter-atrial septum findings", "Ventricular septum findings", "Pericardium findings", "Other findings",
+    "Report recommendations findings", "Left atrial appendage findings", "Pulmonary arteries findings",
+    "Pulmonary veins findings", "Hepatic veins findings", "Inferior vena cava findings")
+_CANDIDATE = re.compile(r"ross|greff|transpl|\bh?tx\b|rejet|heart|\boht\b", re.I)   # cheap pre-filter of a field
+# A relative's procedure or a donor's heart is not the patient's.
+_RELATIVE = re.compile(r"\bp[èe]re\b|\bm[èe]re\b|\bfr[èe]re|\bs(?:oe|œ)urs?\b|\bfils\b|\bfilles?\b|\bfamil|\bcousin|"
+                       r"\boncles?\b|\btantes?\b|\bparents?\b|donneu|\bdonor", re.I)
+# Ross: the word, or the pulmonary autograft in aortic position. A pulmonary homograft alone (also used for other
+# repairs) and a Konno alone are not a Ross.
+ROSS = re.compile(r"\bross\b|\bauto-?\s?greffe\s+(?:de\s+la\s+valve\s+)?pulmonaire|\bauto-?\s?greffe\s+en\s+position\s+aortique", re.I)
+# Done: these words win over a planning word in the same sentence ("redo", "statut post", the autograft described).
+ROSS_DONE = re.compile(r"\bs/?p\b|\bpost\b|post-|statut|status|\bredo\b|auto-?\s?greffe|homo-?\s?greffe|\bpo\b|\bj\s?\d|"
+                       r"jour\s+\d|op[ée]r[ée]|\bsubi|ATCD|ant[ée]c[ée]dent", re.I)
+# Planned, discussed or one option among others: not (yet) a Ross.
+ROSS_PLANNED = re.compile(
+    r"pr[ée][- ]?op|\bpr[ée]\b|\bp[ée]-?op\b|pr[ée][- ]?ross|attente|pourrait|propos|sugg[ée]r|recommand|protocole|"
+    r"pr[ée]vue?s?\b|pr[ée]vision|[àa]\s+venir|candidat|envisag|planifi|annul(?!o)|"
+    r"refus|\bvs\.?\b|versus|\bou\s+(?:une?\s+)?(?:RVA|PVA|Bentall|TAVI|bio|m[ée]ca|plastie|Yacoub|David)|possib|discussion|"
+    r"discut|consid[ée]r|r[ée]f[ée]r|[ée]valuation\s+pr[ée]|bilan\s+pr[ée]|en\s+vue|\bross\s*\?|futur|[ée]ventuel|\bavant\b", re.I)
+# Heart transplant, explicit ("greffe cardiaque", "coeur greffé", "transplantation cardiaque", "Tx cardiaque", English).
+TRANSPLANT_HEART = re.compile(
+    r"(?:greff(?:e|[ée]e?s?)|transplant\w*|\bH?Tx)\s+(?:combin[ée]e\s+)?(?:de\s+|du\s+)?(?:cardiaque|cardique|c(?:oe|œ)ur|"
+    r"cardio-?pulmonaire)|c(?:oe|œ)ur\s+(?:greff|transplant)|heart\s+transplant|\bOHT\b|\bHTx\b", re.I)
+# A graft or transplant without the organ ("greffé en ...", "suivi greffe", "rejet", "fonction du greffon"); an
+# auto-, homo-, allo- or xenograft is not one.
+TRANSPLANT_ANY = re.compile(
+    r"(?<!auto-)(?<!homo-)(?<!allo-)(?<!xéno-)(?<!xeno-)(?<!auto )(?<!homo )\bgreff(?:e|[ée]e?s?)\b|\bre-?greffe\b|"
+    r"\btransplant(?:ation|[ée]e?s?)?\b|\brejets?\b|fonction\s+(?:du\s+)?greffon|\bgreffon\s+cardiaque", re.I)
+# Done, about the transplant itself (a "post" about something else does not count).
+TRANSPLANT_DONE = re.compile(r"post[- ]?\s?(?:greff|transpl|tx\b)|\bs/?p\s+(?:\w+\s+){0,2}?(?:greff|transpl|tx\b)|statut\s+post|"
+                             r"status\s+post|\bredo\b|re-?greffe|fonction\s+(?:du\s+)?greffon|"
+                             r"greff[ée]e?s?\s+(?:cardiaque\s+)?(?:depuis|en|le|il\s+y\s+a|\d)\b", re.I)
+TRANSPLANT_PLANNED = re.compile(
+    r"pr[ée][- ]?(?:greff|transpl|tx)|\bpr[ée]\b\s*-?\s*(?:\w+\s*/\s*)?(?:greff|transpl|L?VAD|HM\s?\d|heart\s?mate)|attente|"
+    r"candidat|\bliste|[ée]ligib|refus|contre-?\s?indi|pont\s+(?:[àa]\s+)?(?:la\s+)?(?:greff|transpl)|bridge|en\s+vue|"
+    r"[ée]val\w*\s+(?:pour\s+|de\s+)?(?:la\s+)?(?:greff|transpl)|possib|discussion|discut|envisag|futur|"
+    r"indication\s+de\s+(?:greff|transpl)|\bL?VAD\b|\bHM\s?[23I]|heart\s?mate|\bDAV\b|\bLVD\b|consid[ée]r|\blist[ée]e?s?\b|"
+    r"\bou\s+(?:une?\s+)?(?:greff|transpl)", re.I)
+TRANSPLANT_DENIED = re.compile(r"(?:pas\s+de|sans|aucune?|non)\s+(?:\w+\s+){0,2}?(?:greff|transpl)", re.I)
+_ORGAN = (r"(?:r[ée]nale?s?|reins?|h[ée]patiques?|foie|pulmonaires?|poumons?|bi-?pulmonaires?|moelles?|cellules?\s+souches|"
+          r"h[ée](?:pa|ap)tiques?|h[ée]matopo\w*|corn[ée]es?|osseuses?|cutan[ée]es?|peau|pancr[ée]a\w*|intestin\w*|ilots?|"
+          r"kidney|liver|lung|marrow|CSH|GCSH)")
+TRANSPLANT_OTHER_ORGAN = re.compile(
+    r"(?:greff\w*|transplant\w*|\bTx)\s+(?:combin[ée]e\s+)?(?:de\s+(?:la\s+|l['’]\s*)?|du\s+|d['’]\s*|des\s+)?(?:\w+\s+)?"
+    + _ORGAN + r"\b|\b" + _ORGAN + r"\s+(?:greff|transpl)|allogreff|autogreffe\s+de\s+(?:moelle|cell)|\bGVHD?\b|allog[ée]n|"
+    r"chimio|radioth|lymphom|leuc[ée]mi|my[ée]lom", re.I)
+TRANSPLANT_CLINIC = re.compile(r"clinique\s+(?:de\s+)?(?:greff|transpl)|vu\s+en\s+greffe|[ée]quipe\s+de\s+(?:greff|transpl)", re.I)
+TRANSPLANT_VASCULAR = re.compile(
+    r"\bgreffons?\s+(?:\w+\s+)?(?:aort|ao\b|veineu|mammaire|marginal|coronar|prot|vasc|tube|dacron|#)|"
+    r"greff\w*\s+(?:de\s+(?:l['’]\s*)?|d['’]\s*)?(?:aort|aorte|valv|veine|veineu|mammaire|saph|coronar|vasc|AMI)", re.I)
+TRANSPLANT_GRAFT_FUNCTION = re.compile(r"(?:fonction|fct|dysfonction\w*|dysfct)\s+(?:\w+\s+)?(?:du\s+)?greffon(?!\s+aort)|\brejets?\b", re.I)
+
+
+def ross_sentence(s):
+    """True when the sentence states that the patient had a Ross procedure (not planned, discussed or a relative's)."""
+    if not ROSS.search(s) or _RELATIVE.search(s):
+        return False
+    return bool(ROSS_DONE.search(s)) or not ROSS_PLANNED.search(s)
+
+
+def transplant_sentence(s):
+    """True when the sentence states that the patient had a heart transplant. Without the organ named, another
+    organ's transplant, a transplant clinic visit and a vascular graft do not count."""
+    heart = TRANSPLANT_HEART.search(s)
+    if not (heart or TRANSPLANT_ANY.search(s)):
+        return False
+    done = TRANSPLANT_DONE.search(s)
+    if (TRANSPLANT_DENIED.search(s) and not done) or _RELATIVE.search(s) or (TRANSPLANT_PLANNED.search(s) and not done):
+        return False
+    if heart:
+        return True
+    if TRANSPLANT_OTHER_ORGAN.search(s) or (TRANSPLANT_CLINIC.search(s) and not done):
+        return False
+    return not (TRANSPLANT_VASCULAR.search(s) and not TRANSPLANT_GRAFT_FUNCTION.search(s))
+
+
+def ross_transplant_reports(rep, fields=ROSS_TRANSPLANT_FIELDS):
+    """Per report: (states a Ross procedure, states a heart transplant), from the sentences of `fields`."""
+    ross, transplant = np.zeros(len(rep), bool), np.zeros(len(rep), bool)
+    for col in fields:
+        for i, t in enumerate(text(rep, col)):
+            if t and (not ross[i] or not transplant[i]) and _CANDIDATE.search(t):
+                for x in P._sentences(t):
+                    ross[i] = ross[i] or ross_sentence(x)
+                    transplant[i] = transplant[i] or transplant_sentence(x)
+    return pd.Series(ross, index=rep.index), pd.Series(transplant, index=rep.index)
+
+
+def from_first(patient, date, flag):
+    """The reports that are flagged, or dated on or after the patient's first flagged report."""
+    k = pd.DataFrame({"pid": patient, "date": date, "flag": flag})
+    first = pd.Series(k[k.flag].groupby("pid").date.min().reindex(patient.to_numpy()).to_numpy(), index=patient.index)
+    return flag | (first.notna() & (date >= first))
+
+
+def patient_bav_labels(patient, date, definite, uncertain, contra, prosthesis, has_text, ross=None, transplant=None):
+    """Per-study BAV label (1, 0 or NaN) and reason from per-report evidence; all inputs are aligned Series. `ross` and
+    `transplant` (labels v2.1; None: labels v2) mask like `prosthesis`, and contra evidence in their windows is not
+    counted."""
     k = pd.DataFrame({"pid": patient, "date": date, "bav": definite, "unc": uncertain, "contra": contra, "prosth": prosthesis})
     g = k.groupby("pid")
     bav = patient.map(g.bav.any()).astype(bool)
     uncertain_only = ~bav & patient.map(g.unc.any()).astype(bool)
-    conflict = bav & patient.map(g.contra.any()).astype(bool)
     first = pd.Series(k[k.prosth].groupby("pid").date.min().reindex(patient.to_numpy()).to_numpy(), index=patient.index)
     replaced = prosthesis | (first.notna() & (date >= first))
-    reason = pd.Series(np.select([replaced, ~has_text, bav, uncertain_only],
-                                 ["prosthesis", "no_av_text", "bav_patient", "uncertain_only"], "negative"), index=patient.index)
+    masks, names = [replaced], ["prosthesis"]
+    if ross is not None or transplant is not None:
+        none = pd.Series(False, index=patient.index)
+        ross_window = from_first(patient, date, none if ross is None else ross.astype(bool))
+        transplant_window = from_first(patient, date, none if transplant is None else transplant.astype(bool))
+        k["contra"] = contra & ~ross_window & ~transplant_window
+        masks, names = [replaced, ross_window, transplant_window], ["prosthesis", "ross", "transplant"]
+        replaced = replaced | ross_window | transplant_window
+    conflict = bav & patient.map(k.groupby("pid").contra.any()).astype(bool)
+    reason = pd.Series(np.select(masks + [~has_text, bav, uncertain_only],
+                                 names + ["no_av_text", "bav_patient", "uncertain_only"], "negative"), index=patient.index)
     label = reason.map({"bav_patient": 1.0, "negative": 0.0})
     return label, reason, bav, conflict, replaced
 
 
-def assemble(rep, bic_rows, bic, mor_rows, mor, eff_rows, eff, allow_missing=False):
+def assemble(rep, bic_rows, bic, mor_rows, mor, eff_rows, eff, allow_missing=False, mask_ross_transplant=False):
     rep = rep.copy()
     av, co = text(rep, AV), text(rep, CONCL)
     date = pd.to_datetime(rep["StudyDate"], errors="coerce")
@@ -227,13 +352,22 @@ def assemble(rep, bic_rows, bic, mor_rows, mor, eff_rows, eff, allow_missing=Fal
     uncertain = (cat == "uncertain") | (stmt == "uncertain")
     contra = ((cat == "not_bicuspid") & ~other_morph) | (tri & ~definite & ~uncertain)
     has_text = (av != "") | (co != "")
-    label, reason, bav, conflict, replaced = patient_bav_labels(rep["Dossier"], date, definite, uncertain, contra, prosthesis, has_text)
+    extra = {}
+    if mask_ross_transplant:
+        ross, transplant = ross_transplant_reports(rep)
+        extra = {"ross": ross, "transplant": transplant}
+    label, reason, bav, conflict, replaced = patient_bav_labels(rep["Dossier"], date, definite, uncertain, contra, prosthesis,
+                                                                has_text, **extra)
 
     rep["av_morphology_report"] = np.select(
         [prosthesis & ~definite, morph.eq("unicuspid"), morph.eq("quadricuspid"), definite, uncertain, contra],
         ["prosthesis", "unicuspid", "quadricuspid", "bicuspid", "uncertain", "tricuspid_or_denied"], "not_stated")
     rep["av_prosthesis_report"] = prosthesis
     rep["av_replaced"] = replaced
+    if mask_ross_transplant:
+        rep["av_ross_report"], rep["heart_transplant_report"] = ross, transplant
+        rep["av_ross_window"] = from_first(rep["Dossier"], date, ross)
+        rep["heart_transplant_window"] = from_first(rep["Dossier"], date, transplant)
     rep["bav_patient"] = bav
     rep["bav_patient_conflict"] = conflict
     rep["bav_label"] = label
@@ -264,9 +398,14 @@ def assemble(rep, bic_rows, bic, mor_rows, mor, eff_rows, eff, allow_missing=Fal
     rep["pe_present"] = cls.map({0.0: 0.0, 1.0: 1.0, 2.0: 1.0})
     rep["pe_grade_stated"], rep["pe_max_size_mm"], rep["pe_haemodynamic_effect"] = grade, mm, hemo
     rep["pe_evidence"], rep["pe_judge_runs"], rep["pe_source"] = ev, runs, src
-    rep["labels_v2_version"] = VERSION
-    return rep, {"prosthesis_regex_judge_agreement": float((prx[judged] == (vstat[judged] != "native")).mean()),
-                 "judged_av_rows": int(judged.sum()), "effusion_not_judged": missing}
+    rep["labels_v2_version"] = VERSION_V2_1 if mask_ross_transplant else VERSION
+    checks = {"prosthesis_regex_judge_agreement": float((prx[judged] == (vstat[judged] != "native")).mean()),
+              "judged_av_rows": int(judged.sum()), "effusion_not_judged": missing}
+    if mask_ross_transplant:
+        checks.update({"ross_reports": int(ross.sum()), "heart_transplant_reports": int(transplant.sum()),
+                       "ross_reports_judged": int((ross & judged).sum()),
+                       "ross_reports_judged_native": int((ross & judged & (vstat == "native")).sum())})
+    return rep, checks
 
 
 def summary(rep):
@@ -279,6 +418,9 @@ def summary(rep):
            "pe_source": rep.pe_source.value_counts().to_dict(),
            "pe_grade_stated_judged": rep.pe_grade_stated[rep.pe_source == "judge"].value_counts().to_dict(),
            "pe_haemodynamic_effect_present": int((rep.pe_haemodynamic_effect == "present").sum())}
+    for c in ("av_ross_report", "heart_transplant_report", "av_ross_window", "heart_transplant_window"):
+        if c in rep:
+            out[c] = {"reports": int(rep[c].sum()), "patients": int(rep.Dossier[rep[c]].nunique())}
     year = rep.groupby("StudyDate_Year").agg(
         reports=("bav_label", "size"), bav_1=("bav_label", lambda x: int((x == 1).sum())), bav_0=("bav_label", lambda x: int((x == 0).sum())),
         pe_0=("pe_class3", lambda x: int((x == 0).sum())), pe_1=("pe_class3", lambda x: int((x == 1).sum())), pe_2=("pe_class3", lambda x: int((x == 2).sum())))
@@ -303,6 +445,9 @@ def main(argv=None):
     s.add_argument("--work-dir", required=True)
     s.add_argument("--out", required=True)
     s.add_argument("--allow-missing", action="store_true", help="Dry run while the effusion judge is still running.")
+    s.add_argument("--mask-ross-transplant", action="store_true",
+                   help="Labels v2.1: mask a Ross procedure and a heart transplant like a prosthesis (default: labels v2).")
+    s.add_argument("--summary-dir", help="Where the summary JSON and the counts by year go (default: --work-dir).")
     args = p.parse_args(argv)
     os.umask(0o077)
     w = Path(args.work_dir)
@@ -328,7 +473,8 @@ def main(argv=None):
         rep, checks = assemble(pd.read_parquet(args.bicuspid_reports),
                                pd.read_parquet(b / "inputs.parquet"), majority(b / "judge_run{}.jsonl"),
                                pd.read_parquet(w / "morph_inputs.parquet"), majority(w / "morph_judge_run{}.jsonl"),
-                               pd.read_parquet(w / "effusion_inputs.parquet"), majority(w / "effusion_judge_run{}.jsonl"), args.allow_missing)
+                               pd.read_parquet(w / "effusion_inputs.parquet"), majority(w / "effusion_judge_run{}.jsonl"), args.allow_missing,
+                               args.mask_ross_transplant)
         out, year = summary(rep)
         print(json.dumps({**checks, **out}, indent=1, default=str))
         print(year.to_string())
@@ -336,8 +482,9 @@ def main(argv=None):
             tmp = args.out + ".tmp"
             rep.to_parquet(tmp, index=False)
             os.replace(tmp, args.out)
-            year.to_csv(w / "labels_v2_counts_by_year.csv")
-            (w / "labels_v2_summary.json").write_text(json.dumps({**checks, **out}, indent=1, default=str))
+            d = Path(args.summary_dir) if args.summary_dir else w
+            year.to_csv(d / "labels_v2_counts_by_year.csv")
+            (d / "labels_v2_summary.json").write_text(json.dumps({**checks, **out}, indent=1, default=str))
 
 
 if __name__ == "__main__":
